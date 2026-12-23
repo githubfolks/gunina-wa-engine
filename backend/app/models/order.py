@@ -1,0 +1,198 @@
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any
+
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, String, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base, TenantScopedMixin, TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class ConversationState(StrEnum):
+    IDLE = "idle"
+    COLLECTING = "collecting"
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    ESCALATED = "escalated"
+
+
+class OrderStatus(StrEnum):
+    DRAFT = "draft"
+    PENDING_APPROVAL = "pending_approval"
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"
+    SYNCED_TO_TALLY = "synced_to_tally"
+    PACKED = "packed"
+    DISPATCHED = "dispatched"
+    DELIVERED = "delivered"
+    CANCELLED = "cancelled"
+
+
+class ErpSyncStatus(StrEnum):
+    NOT_READY = "not_ready"
+    QUEUED = "queued"
+    SYNCED = "synced"
+    FAILED = "failed"
+
+
+class TaskType(StrEnum):
+    CREDIT_APPROVAL = "credit_approval"
+    DISPATCH = "dispatch"
+    DELIVERY = "delivery"
+    ESCALATION = "escalation"
+
+
+class TaskStatus(StrEnum):
+    OPEN = "open"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    COMPLETED = "completed"
+
+
+class Conversation(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
+    __tablename__ = "conversations"
+
+    customer_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customers.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    wa_thread_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    state: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ConversationState.IDLE.value
+    )
+    draft_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    last_customer_msg_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class WebhookEvent(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
+    __tablename__ = "webhook_events"
+
+    meta_message_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, unique=True, index=True
+    )
+    sender_phone: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    message_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    text_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    media_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    media_mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    media_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    signature_valid: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    processing_status: Mapped[str] = mapped_column(String(32), nullable=False, default="received")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Order(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
+    __tablename__ = "orders"
+
+    order_reference: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True, index=True
+    )
+    customer_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customers.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=OrderStatus.DRAFT.value, index=True
+    )
+    subtotal: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00")
+    )
+    tax_amount: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00")
+    )
+    total_amount: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00")
+    )
+    credit_limit_snapshot: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    exposure_snapshot: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    is_stale_erp_snapshot: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    erp_sync_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ErpSyncStatus.NOT_READY.value, index=True
+    )
+    tally_voucher_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    raw_input_media_urls: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class OrderItem(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
+    __tablename__ = "order_items"
+
+    order_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    catalog_item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("catalog_items.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    item_name_snapshot: Mapped[str] = mapped_column(String(255), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3), nullable=False)
+    unit: Mapped[str] = mapped_column(String(32), nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    line_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+
+
+class Task(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
+    __tablename__ = "tasks"
+
+    order_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    task_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    assigned_role: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    assigned_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=TaskStatus.OPEN.value, index=True
+    )
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    proof_of_delivery_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    acted_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    acted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Invoice(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
+    __tablename__ = "invoices"
+
+    customer_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customers.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    order_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    tally_voucher_no: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    invoice_date: Mapped[date] = mapped_column(Date, nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    pdf_object_key: Mapped[str] = mapped_column(Text, nullable=False)
