@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, case, null, select
+from sqlalchemy import and_, case, func, null, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -214,12 +214,51 @@ async def sync_inbound_customers(
 _UNSAFE_KEY_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def invoice_pdf_key(tenant_id: uuid.UUID, voucher_no: str) -> str:
+def invoice_pdf_key(
+    tenant_id: uuid.UUID, voucher_no: str, voucher_guid: str | None = None
+) -> str:
     """Storage key for an invoice PDF. The readable part is sanitized (so ``A/1`` and ``A_1``
-    look alike); the hash of the exact voucher number keeps their files distinct."""
+    look alike); the hash of the voucher's identity (GUID if known, else the exact number)
+    keeps their files distinct, including numbers reused in another financial year."""
     readable = _UNSAFE_KEY_CHARS.sub("_", voucher_no).strip("._")[:80] or "invoice"
-    digest = hashlib.sha256(voucher_no.encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256((voucher_guid or voucher_no).encode("utf-8")).hexdigest()[:12]
     return f"{tenant_id}/invoices/{readable}-{digest}.pdf"
+
+
+async def _invoice_customer(
+    db: AsyncSession, tenant_id: uuid.UUID, inv: InboundInvoicePayload
+) -> tuple[Customer | None, str]:
+    """Match by Tally ledger name (what the voucher carries), then by phone."""
+    if inv.tally_ledger_name:
+        matches = (
+            await db.execute(
+                select(Customer)
+                .where(
+                    Customer.tenant_id == tenant_id,
+                    Customer.tally_ledger_name == inv.tally_ledger_name.strip(),
+                )
+                .limit(2)
+            )
+        ).scalars().all()
+        if len(matches) == 1:
+            return matches[0], ""
+        if len(matches) > 1:
+            return None, f"Ledger '{inv.tally_ledger_name}' matches several customers"
+    if inv.customer_whatsapp_phone:
+        customer = (
+            await db.execute(
+                select(Customer).where(
+                    Customer.tenant_id == tenant_id,
+                    Customer.whatsapp_phone == normalize_phone(inv.customer_whatsapp_phone),
+                )
+            )
+        ).scalar_one_or_none()
+        if customer is not None:
+            return customer, ""
+    return None, (
+        f"Customer not found for voucher {inv.tally_voucher_no} "
+        f"(ledger '{inv.tally_ledger_name or '-'}')"
+    )
 
 
 async def sync_inbound_invoices(
@@ -236,72 +275,98 @@ async def sync_inbound_invoices(
     errors: list[str] = []
 
     for inv in invoices:
-        customer = (
-            await db.execute(
-                select(Customer).where(
-                    Customer.tenant_id == agent.tenant_id,
-                    Customer.whatsapp_phone == normalize_phone(inv.customer_whatsapp_phone),
-                )
-            )
-        ).scalar_one_or_none()
+        customer, problem = await _invoice_customer(db, agent.tenant_id, inv)
         if customer is None:
             failed += 1
-            errors.append(f"Customer not found for voucher {inv.tally_voucher_no}")
-            continue
-
-        order_id: uuid.UUID | None = None
-        if inv.order_reference:
-            order_id = (
-                await db.execute(
-                    select(Order.id).where(
-                        Order.tenant_id == agent.tenant_id,
-                        Order.order_reference == inv.order_reference,
-                    )
-                )
-            ).scalar_one_or_none()
-
-        try:
-            pdf_bytes = base64.b64decode(inv.pdf_base64, validate=True)
-        except (binascii.Error, ValueError):
-            failed += 1
-            errors.append(f"Invalid base64 PDF for voucher {inv.tally_voucher_no}")
-            continue
-
-        if not pdf_bytes.startswith(b"%PDF-"):
-            failed += 1
-            errors.append(f"Attachment is not a PDF for voucher {inv.tally_voucher_no}")
+            errors.append(problem)
             continue
 
         voucher_no = inv.tally_voucher_no.strip()
-        stored_key = await media_storage.put_bytes(
-            invoice_pdf_key(agent.tenant_id, voucher_no), pdf_bytes, "application/pdf"
-        )
+        voucher_guid = (inv.tally_voucher_guid or "").strip() or None
 
-        # Re-syncing a voucher (agent retry, amended invoice) updates the existing row.
-        await db.execute(
-            pg_insert(Invoice)
-            .values(
-                id=uuid.uuid4(),
-                tenant_id=agent.tenant_id,
-                customer_id=customer.id,
-                order_id=order_id,
-                tally_voucher_no=voucher_no,
-                invoice_date=inv.invoice_date,
-                amount=inv.amount,
-                pdf_object_key=stored_key,
+        stored_key: str | None = None
+        if inv.pdf_base64:
+            try:
+                pdf_bytes = base64.b64decode(inv.pdf_base64, validate=True)
+            except (binascii.Error, ValueError):
+                failed += 1
+                errors.append(f"Invalid base64 PDF for voucher {voucher_no}")
+                continue
+            if not pdf_bytes.startswith(b"%PDF-"):
+                failed += 1
+                errors.append(f"Attachment is not a PDF for voucher {voucher_no}")
+                continue
+            stored_key = await media_storage.put_bytes(
+                invoice_pdf_key(agent.tenant_id, voucher_no, voucher_guid),
+                pdf_bytes,
+                "application/pdf",
             )
-            .on_conflict_do_update(
-                constraint="uq_invoices_tenant_voucher_no",
-                set_={
-                    "customer_id": customer.id,
-                    "order_id": order_id,
-                    "invoice_date": inv.invoice_date,
-                    "amount": inv.amount,
-                    "pdf_object_key": stored_key,
-                    "updated_at": datetime.now(UTC),
-                },
-            )
+
+        # Only the customer's own orders can be linked.
+        refs = inv.all_order_references()
+        linked_orders = (
+            (
+                await db.execute(
+                    select(Order)
+                    .where(
+                        Order.tenant_id == agent.tenant_id,
+                        Order.customer_id == customer.id,
+                        Order.order_reference.in_(refs),
+                    )
+                    .order_by(Order.created_at)
+                )
+            ).scalars().all()
+            if refs
+            else []
         )
+        first_order_id = linked_orders[0].id if linked_orders else None
+
+        insert = pg_insert(Invoice).values(
+            id=uuid.uuid4(),
+            tenant_id=agent.tenant_id,
+            customer_id=customer.id,
+            order_id=first_order_id,
+            tally_voucher_no=voucher_no,
+            tally_voucher_guid=voucher_guid,
+            invoice_date=inv.invoice_date,
+            amount=inv.amount,
+            pdf_object_key=stored_key,
+        )
+        # Re-syncing a voucher (every cycle re-sends recent invoices, or it was amended)
+        # updates the row; an existing PDF or order link is kept if this sync has none.
+        updates = {
+            "customer_id": customer.id,
+            "tally_voucher_no": voucher_no,
+            "order_id": func.coalesce(insert.excluded.order_id, Invoice.order_id),
+            "invoice_date": inv.invoice_date,
+            "amount": inv.amount,
+            "pdf_object_key": func.coalesce(
+                insert.excluded.pdf_object_key, Invoice.pdf_object_key
+            ),
+            "updated_at": datetime.now(UTC),
+        }
+        if voucher_guid:
+            stmt = insert.on_conflict_do_update(
+                constraint="uq_invoices_tenant_voucher_guid", set_=updates
+            )
+        else:
+            stmt = insert.on_conflict_do_update(
+                index_elements=["tenant_id", "tally_voucher_no"],
+                index_where=Invoice.tally_voucher_guid.is_(None),
+                set_=updates,
+            )
+        await db.execute(stmt)
+
+        if linked_orders:
+            # Credit exposure stops counting these once a later ledger snapshot includes them.
+            await db.execute(
+                update(Order)
+                .where(
+                    Order.id.in_([o.id for o in linked_orders]),
+                    Order.invoiced_at.is_(None),
+                )
+                .values(invoiced_at=datetime.now(UTC))
+            )
         processed += 1
 
     now = datetime.now(UTC)

@@ -46,6 +46,11 @@ class Tenant(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     wa_template_language: Mapped[str] = mapped_column(
         String(16), nullable=False, default="en", server_default="en"
     )
+    # Orders already written to Tally keep counting toward credit exposure until invoiced,
+    # but at most this many days (covers invoices raised without picking the Sales Order).
+    exposure_max_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=30, server_default="30"
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 

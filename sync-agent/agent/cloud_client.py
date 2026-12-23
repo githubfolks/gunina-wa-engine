@@ -72,6 +72,11 @@ class CloudSyncClient:
             "POST", "/sync/inbound/customers", json_body={"customers": customers}
         )
 
+    async def push_invoices(self, invoices: list[dict[str, Any]]) -> dict[str, Any]:
+        return await self._request(
+            "POST", "/sync/inbound/invoices", json_body={"invoices": invoices}
+        )
+
     async def pull_outbound_orders(self) -> list[dict[str, Any]]:
         return await self._request("GET", "/sync/outbound/orders")
 

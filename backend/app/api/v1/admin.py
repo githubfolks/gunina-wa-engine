@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -222,6 +222,51 @@ async def update_whatsapp_templates(
     await db.commit()
     await db.refresh(tenant)
     return _whatsapp_config_read(tenant)
+
+
+class CreditSettings(BaseModel):
+    """Orders already written to Tally keep counting toward a customer's credit exposure
+    until a Tally invoice against them is synced, or for at most this many days."""
+
+    exposure_max_days: int = Field(..., ge=1, le=365)
+
+
+@router.get("/admin/credit-settings", response_model=CreditSettings)
+async def get_credit_settings(
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> CreditSettings:
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    return CreditSettings(exposure_max_days=tenant.exposure_max_days)
+
+
+@router.put("/admin/credit-settings", response_model=CreditSettings)
+async def update_credit_settings(
+    payload: CreditSettings,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> CreditSettings:
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    before = tenant.exposure_max_days
+    tenant.exposure_max_days = payload.exposure_max_days
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_type="user",
+            actor_id=str(current_admin.id),
+            action="tenant.credit_settings_updated",
+            entity_type="tenant",
+            entity_id=str(tenant.id),
+            before_state={"exposure_max_days": before},
+            after_state=payload.model_dump(),
+        )
+    )
+    await db.commit()
+    return payload
 
 
 class TenantHealthSummary(BaseModel):

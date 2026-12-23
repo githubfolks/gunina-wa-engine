@@ -215,6 +215,9 @@ async def list_invoices(
     return [InvoiceRead.model_validate(inv) for inv in invoices]
 
 
+NO_PDF_DETAIL = "No PDF is available for this invoice yet"
+
+
 async def _get_visible_invoice(db: AsyncSession, user: User, invoice_id: uuid.UUID) -> Invoice:
     """Invoice in the user's tenant that they may see (dealers: only their own)."""
     inv = (
@@ -270,7 +273,9 @@ async def create_invoice_download_link(
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceDownloadLink:
     """Return a short-lived link the app can open in the system browser / PDF viewer."""
-    await _get_visible_invoice(db, current_user, invoice_id)
+    inv = await _get_visible_invoice(db, current_user, invoice_id)
+    if not inv.pdf_object_key:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_PDF_DETAIL)
     token = create_invoice_download_token(
         user_id=current_user.id,
         tenant_id=current_user.tenant_id,
@@ -293,6 +298,8 @@ async def download_invoice_pdf(
     # Permissions are re-checked on every download, so a link stops working if the user is
     # deactivated or loses access to the invoice.
     inv = await _get_visible_invoice(db, current_user, invoice_id)
+    if not inv.pdf_object_key:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_PDF_DETAIL)
     try:
         pdf_bytes = await storage.get_bytes(inv.pdf_object_key)
     except FileNotFoundError as exc:

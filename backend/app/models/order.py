@@ -9,11 +9,13 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -141,6 +143,8 @@ class Order(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
         nullable=True,
     )
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # First time a synced Tally invoice referenced this order.
+    invoiced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class OrderItem(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
@@ -203,7 +207,17 @@ class Task(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
 class Invoice(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     __tablename__ = "invoices"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "tally_voucher_no", name="uq_invoices_tenant_voucher_no"),
+        # Voucher numbers can repeat across financial years; the GUID identifies the voucher.
+        UniqueConstraint(
+            "tenant_id", "tally_voucher_guid", name="uq_invoices_tenant_voucher_guid"
+        ),
+        Index(
+            "uq_invoices_tenant_voucher_no_legacy",
+            "tenant_id",
+            "tally_voucher_no",
+            unique=True,
+            postgresql_where=text("tally_voucher_guid IS NULL"),
+        ),
     )
 
     customer_id: Mapped[uuid.UUID] = mapped_column(
@@ -218,6 +232,8 @@ class Invoice(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
         nullable=True,
     )
     tally_voucher_no: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    tally_voucher_guid: Mapped[str | None] = mapped_column(String(128), nullable=True)
     invoice_date: Mapped[date] = mapped_column(Date, nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
-    pdf_object_key: Mapped[str] = mapped_column(Text, nullable=False)
+    # Null until a PDF is supplied (Tally's XML interface syncs data, not PDFs).
+    pdf_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -17,7 +17,9 @@ Every 5 minutes it:
 1. reads **stock items** (name, unit, stock, selling rate) and **customers** (Sundry Debtors:
    mobile number, credit limit, outstanding balance) from Tally and sends them to Gunina;
 2. collects WhatsApp orders that are confirmed and approved, and creates them in Tally as
-   **Sales Orders**.
+   **Sales Orders**;
+3. reads **sales invoices** from the last 7 days (number, date, party, total, and the Sales
+   Orders they were made against) and sends them to Gunina, so customers see them in the app.
 
 The agent only makes outgoing HTTPS connections, so no firewall ports or router changes are
 needed. If Tally is closed or the internet is down, nothing is lost: orders wait in a local
@@ -58,6 +60,12 @@ The agent creates WhatsApp orders as Sales Order vouchers.
 2. Under Inventory, set **Enable Order Processing** to `Yes`.
 3. Make sure the voucher type **Sales Order** exists and is active
    (Gateway → Alter → Voucher Types).
+
+**When invoicing a WhatsApp order, make the Sales Invoice against its Sales Order** (pick the
+`ORD-...` order in the invoice's *Order No(s)* field). Gunina counts an order towards the
+customer's credit limit until it sees an invoice for it. An invoice made without picking the
+order still syncs, but the order keeps counting for up to 30 days (see
+[Known limitations](#known-limitations)).
 
 ## Step 3 – Prepare masters
 
@@ -143,6 +151,7 @@ In `C:\ProgramData\GuninaTallySyncAgent`, copy `.env.example` to `.env` and edit
 | `TALLY_COMPANY_NAME` | The company name **exactly** as shown in TallyPrime |
 | `TALLY_DEFAULT_GODOWN` | Godown for orders (default `Main Location`) |
 | `SYNC_INTERVAL_SECONDS` | `300` (5 minutes) is recommended |
+| `INVOICE_LOOKBACK_DAYS` | Optional, default `7`: how many days of sales invoices each cycle re-reads (1–90). Raise it for the first sync to bring in older invoices, then set it back. |
 
 The `.env` file holds the agent's password, so keep it out of shared folders and backups that
 others can read.
@@ -184,6 +193,9 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
       godown. Its reference is the Gunina order reference (`ORD-...`).
 - [ ] Close TallyPrime, place another test order, reopen Tally: the order should arrive on the
       next cycle without being created twice.
+- [ ] Invoice the test order in Tally against its Sales Order. Within 5 minutes the invoice
+      should appear in the customer's *Invoices* screen (without a PDF button), and the agent
+      log's "Sync cycle completed" line should show `inbound_invoices_synced=1` or more.
 
 ## Troubleshooting
 
@@ -195,13 +207,21 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
 | Order shows **failed** write-back in Gunina | Tally rejected the voucher: usually Order Processing off (step 2), wrong godown name, or the item/ledger was renamed. Fix it, then requeue the order from Gunina (`POST /api/v1/orders/{id}/erp-requeue`). |
 | Order marked failed with "outcome unknown" | The connection dropped while Tally was saving it. **Check Tally for the voucher before requeueing**, or it may be created twice. |
 | Admins got "Tally sync agent offline" | PC off or asleep, service stopped, or no internet. Check *Services → GuninaTallySyncAgent* and the log files. |
+| Invoice missing from the app | It is older than `INVOICE_LOOKBACK_DAYS`, the party ledger isn't a customer in Gunina (check the sync log for "Customer not found"), or two Gunina customers share that ledger name. Cancelled invoices are skipped. |
+| Customer is held for credit approval although Tally shows room | An order already in Tally still counts until its invoice syncs **and** the next customer sync brings the new balance (one cycle later). Invoice against the Sales Order, or lower the window in `PUT /api/v1/admin/credit-settings`. |
 | Service won't start | Check `logs\stderr.log`. Common causes: missing or mistyped `.env` value, or the token was revoked. |
 
 ## Known limitations
 
-- **Invoices are not synced yet.** Invoices raised in Tally do not appear in the Gunina app.
-- **Credit exposure:** once an order is in Tally as a Sales Order it no longer counts towards the
-  customer's credit limit in Gunina, and Tally only counts it once it is invoiced. Large
-  back-to-back orders can therefore exceed the limit. A fix is planned.
+- **Invoice PDFs are not synced.** Tally's XML interface can't produce PDFs, so invoices appear
+  in the app as data (number, date, amount) without a download button. The cloud accepts a
+  PDF if one is supplied later.
+- **Credit exposure** is the Tally outstanding balance plus every Gunina order Tally doesn't
+  count yet: an order counts until its invoice has synced and a later customer sync includes it,
+  or until it is 30 days old (change with `PUT /api/v1/admin/credit-settings`,
+  `exposure_max_days` 1–365). Orders that never reached Tally always count.
+- **Partial or cancelled invoices:** one invoice against an order takes the whole order out of
+  the count, even if it covers only part of it. Cancelling an invoice in Tally after it synced
+  does not put the order back.
 - **Items or customers deleted in Tally** stay active (and orderable) in Gunina. Tell the Gunina
   team so they can remove them.

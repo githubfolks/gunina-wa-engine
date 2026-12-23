@@ -3,7 +3,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class InboundCatalogItemPayload(BaseModel):
@@ -36,16 +36,34 @@ class InboundCustomerBatchRequest(BaseModel):
 
 
 class InboundInvoicePayload(BaseModel):
-    customer_whatsapp_phone: str = Field(..., min_length=8, max_length=32)
-    order_reference: str | None = Field(default=None, max_length=64)
+    """A Tally sales invoice. The customer is matched by ledger name (or phone); the
+    invoice is linked to every Gunina order whose reference it carries."""
+
     tally_voucher_no: str = Field(..., min_length=1, max_length=128)
+    # Identifies the voucher across financial years (numbers can restart each year).
+    tally_voucher_guid: str | None = Field(default=None, max_length=128)
     invoice_date: date
     amount: Decimal = Field(..., ge=Decimal("0.00"))
-    # ~10 MB of PDF once decoded
-    pdf_base64: str = Field(..., min_length=10, max_length=14_000_000)
+    tally_ledger_name: str | None = Field(default=None, min_length=1, max_length=255)
+    customer_whatsapp_phone: str | None = Field(default=None, min_length=8, max_length=32)
+    order_references: list[str] = Field(default_factory=list, max_length=50)
+    order_reference: str | None = Field(default=None, max_length=64)  # legacy single ref
+    # Optional: Tally's XML interface cannot render PDFs. ~10 MB once decoded.
+    pdf_base64: str | None = Field(default=None, min_length=10, max_length=14_000_000)
+
+    @model_validator(mode="after")
+    def _needs_customer_key(self) -> "InboundInvoicePayload":
+        if not self.tally_ledger_name and not self.customer_whatsapp_phone:
+            raise ValueError("tally_ledger_name or customer_whatsapp_phone is required")
+        return self
+
+    def all_order_references(self) -> list[str]:
+        refs = [*self.order_references, *([self.order_reference] if self.order_reference else [])]
+        return sorted({r.strip() for r in refs if r and r.strip()})
 
 
 class InboundInvoiceBatchRequest(BaseModel):
+    # Small batches: each invoice may carry a PDF of up to ~10 MB.
     invoices: list[InboundInvoicePayload] = Field(..., min_length=1, max_length=100)
 
 

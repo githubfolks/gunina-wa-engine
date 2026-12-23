@@ -3,7 +3,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 
 class TenantBrandingResponse(BaseModel):
@@ -42,6 +42,12 @@ class InvoiceRead(BaseModel):
     tally_voucher_no: str
     invoice_date: date
     amount: Decimal
+    pdf_object_key: str | None = Field(default=None, exclude=True)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def has_pdf(self) -> bool:
+        return bool(self.pdf_object_key)
 
 
 class InvoiceDownloadLink(BaseModel):
