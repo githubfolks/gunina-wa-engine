@@ -43,7 +43,7 @@ async def test_mobile_branding_device_tokens_customers_and_invoice_download(
     dealer = User(
         tenant_id=tenant.id,
         email="dealer@verma.in",
-        phone="+919800111333",
+        phone="+919877776666",
         full_name="Verma Dealer",
         password_hash=hash_password("StrongPass123!"),
         role=UserRole.DEALER.value,

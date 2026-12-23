@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import UTC, datetime
 
@@ -76,16 +77,30 @@ async def list_customers(
     return [CustomerLedgerRead.model_validate(c) for c in customers]
 
 
+def _normalize_phone(phone: str) -> str:
+    return re.sub(r"\D", "", phone)
+
+
 @router.get("/invoices", response_model=list[InvoiceRead])
 async def list_invoices(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[InvoiceRead]:
-    stmt = (
-        select(Invoice)
-        .where(Invoice.tenant_id == current_user.tenant_id)
-        .order_by(Invoice.invoice_date.desc())
-    )
+    stmt = select(Invoice).where(Invoice.tenant_id == current_user.tenant_id)
+    if current_user.role == UserRole.DEALER.value:
+        user_digits = _normalize_phone(current_user.phone)
+        cust_rows = (
+            await db.execute(
+                select(Customer).where(Customer.tenant_id == current_user.tenant_id)
+            )
+        ).scalars().all()
+        matched_ids = [
+            c.id for c in cust_rows if _normalize_phone(c.whatsapp_phone) == user_digits
+        ]
+        if not matched_ids:
+            return []
+        stmt = stmt.where(Invoice.customer_id.in_(matched_ids))
+    stmt = stmt.order_by(Invoice.invoice_date.desc())
     invoices = (await db.execute(stmt)).scalars().all()
     return [InvoiceRead.model_validate(inv) for inv in invoices]
 
@@ -107,6 +122,20 @@ async def download_invoice_pdf(
     ).scalar_one_or_none()
     if inv is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
+
+    if current_user.role == UserRole.DEALER.value:
+        customer = (
+            await db.execute(
+                select(Customer).where(
+                    Customer.id == inv.customer_id,
+                    Customer.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if customer is None or _normalize_phone(customer.whatsapp_phone) != _normalize_phone(
+            current_user.phone
+        ):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
 
     try:
         pdf_bytes = await storage.get_bytes(inv.pdf_object_key)

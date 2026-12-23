@@ -1,14 +1,18 @@
 import uuid
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from pydantic import BaseModel
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_current_approver
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import encrypt_secret
 from app.models.audit import AuditLog
-from app.models.tenant import Tenant, User
+from app.models.order import ErpSyncStatus, Order, OrderStatus, WebhookEvent
+from app.models.tenant import SyncAgent, Tenant, User
 from app.schemas.auth import UserCreateRequest, UserRead
 from app.schemas.tenant import (
     SyncAgentCreateRequest,
@@ -153,4 +157,60 @@ async def update_whatsapp_config(
         has_access_token=bool(tenant.wa_access_token_enc),
         has_app_secret=bool(tenant.wa_app_secret_enc),
         has_verify_token=bool(tenant.wa_verify_token_enc),
+    )
+
+
+class TenantHealthSummary(BaseModel):
+    stale_agent_alert_minutes: int
+    stale_sync_agents: list[SyncAgentRead]
+    webhook_failures_24h: int
+    pending_approval_orders: int
+    failed_erp_writebacks: int
+
+
+@router.get("/admin/health-summary", response_model=TenantHealthSummary)
+async def get_tenant_health_summary(
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> TenantHealthSummary:
+    settings = get_settings()
+    now = datetime.now(UTC)
+    stale_cutoff = now - timedelta(minutes=settings.stale_agent_alert_minutes)
+    day_ago = now - timedelta(hours=24)
+
+    stale_agents_stmt = select(SyncAgent).where(
+        SyncAgent.tenant_id == current_admin.tenant_id,
+        SyncAgent.is_revoked.is_(False),
+        or_(
+            SyncAgent.last_heartbeat_at.is_(None),
+            SyncAgent.last_heartbeat_at < stale_cutoff,
+        ),
+    )
+    stale_agents = (await db.execute(stale_agents_stmt)).scalars().all()
+
+    wh_fail_stmt = select(func.count(WebhookEvent.id)).where(
+        WebhookEvent.tenant_id == current_admin.tenant_id,
+        WebhookEvent.processing_status.in_(["media_failed", "ai_failed", "failed"]),
+        WebhookEvent.created_at >= day_ago,
+    )
+    webhook_failures_24h = int((await db.execute(wh_fail_stmt)).scalar_one())
+
+    pending_stmt = select(func.count(Order.id)).where(
+        Order.tenant_id == current_admin.tenant_id,
+        Order.status == OrderStatus.PENDING_APPROVAL.value,
+    )
+    pending_approval_orders = int((await db.execute(pending_stmt)).scalar_one())
+
+    erp_fail_stmt = select(func.count(Order.id)).where(
+        Order.tenant_id == current_admin.tenant_id,
+        Order.erp_sync_status == ErpSyncStatus.FAILED.value,
+    )
+    failed_erp_writebacks = int((await db.execute(erp_fail_stmt)).scalar_one())
+
+    return TenantHealthSummary(
+        stale_agent_alert_minutes=settings.stale_agent_alert_minutes,
+        stale_sync_agents=[SyncAgentRead.model_validate(a) for a in stale_agents],
+        webhook_failures_24h=webhook_failures_24h,
+        pending_approval_orders=pending_approval_orders,
+        failed_erp_writebacks=failed_erp_writebacks,
     )

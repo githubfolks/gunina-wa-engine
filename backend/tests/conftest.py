@@ -9,6 +9,7 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.rate_limit import rate_limiter
 from app.main import create_app
 from app.services.queue import get_job_enqueuer
 
@@ -63,6 +64,7 @@ def job_enqueuer() -> RecordingJobEnqueuer:
 async def client(
     db_session: AsyncSession, job_enqueuer: RecordingJobEnqueuer
 ) -> AsyncGenerator[AsyncClient, None]:
+    rate_limiter.reset()
     app = create_app()
 
     async def _override_get_db() -> AsyncGenerator[AsyncSession, None]:

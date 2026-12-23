@@ -60,6 +60,12 @@ class Settings(BaseSettings):
     gemini_embedding_model: str = "gemini-embedding-001"
     ai_http_timeout_seconds: float = 30.0
 
+    # Operational Hardening & Telemetry
+    stale_agent_alert_minutes: int = 15
+    rate_limit_enabled: bool = True
+    rate_limit_auth_per_minute: int = 30
+    rate_limit_webhook_per_minute: int = 120
+
 
 @lru_cache
 def get_settings() -> Settings:
