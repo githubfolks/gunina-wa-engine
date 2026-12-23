@@ -2,6 +2,7 @@ import hashlib
 import logging
 import mimetypes
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -19,6 +20,28 @@ from app.services.queue import JobEnqueuer
 logger = logging.getLogger(__name__)
 
 SUPPORTED_MESSAGE_TYPES = {"text", "audio", "image", "document"}
+PROCESS_EVENT_JOB = "process_inbound_whatsapp_event"
+# Statuses meaning "accepted but not finished"; a worker crash or Redis outage can strand these.
+UNFINISHED_EVENT_STATUSES = ("queued", "ready_for_ai")
+
+
+def event_job_id(event_id: uuid.UUID | str) -> str:
+    """Deterministic ARQ job id so re-enqueueing an event already queued/running is a no-op."""
+    return f"wa-event:{event_id}"
+
+
+async def enqueue_webhook_event(enqueuer: JobEnqueuer, event_id: uuid.UUID) -> bool:
+    """Enqueue an event for processing. Returns False (and logs) instead of raising on failure:
+    the event is already persisted and the stuck-event sweeper will pick it up later."""
+    try:
+        await enqueuer.enqueue(PROCESS_EVENT_JOB, str(event_id), _job_id=event_job_id(event_id))
+        return True
+    except Exception as exc:  # Redis down, network error, etc.
+        logger.warning(
+            "Failed to enqueue webhook event; sweeper will retry",
+            extra={"extra_data": {"event_id": str(event_id), "error": str(exc)}},
+        )
+        return False
 
 
 def extract_inbound_messages(payload: dict[str, Any]) -> tuple[list[NormalizedInboundMessage], int]:
@@ -126,8 +149,10 @@ async def ingest_webhook_payload(
 
     await db.commit()
 
+    # Always ack Meta once events are persisted: failing here would make Meta retry, and the
+    # retry would be deduplicated, stranding the event. The sweeper re-enqueues instead.
     for event_id in accepted_ids:
-        await enqueuer.enqueue("process_inbound_whatsapp_event", str(event_id))
+        await enqueue_webhook_event(enqueuer, event_id)
 
     return WebhookAckResponse(
         status="accepted",
@@ -144,11 +169,23 @@ async def fetch_and_store_event_media(
     wa_client: MetaWhatsAppClient | None = None,
     storage: MediaStorage | None = None,
 ) -> WebhookEvent:
-    """Download media for a queued webhook event before Meta's 5-minute URL TTL expires."""
-    stmt = select(WebhookEvent).where(WebhookEvent.id == webhook_event_id)
+    """Download media for a queued webhook event before Meta's 5-minute URL TTL expires.
+
+    The row lock + ``processed`` check stop a re-run job from resetting an event that another
+    job already finished back to ``ready_for_ai`` (which would process it twice).
+    """
+    stmt = (
+        select(WebhookEvent)
+        .where(WebhookEvent.id == webhook_event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     event = (await db.execute(stmt)).scalar_one_or_none()
     if event is None:
         raise LookupError(f"WebhookEvent not found: {webhook_event_id}")
+    if event.processing_status == "processed":
+        await db.commit()  # nothing pending; ends the transaction and releases the row lock
+        return event
 
     if not event.media_id:
         event.processing_status = "ready_for_ai"
@@ -194,3 +231,33 @@ async def fetch_and_store_event_media(
     await db.commit()
     await db.refresh(event)
     return event
+
+
+async def requeue_stuck_webhook_events(
+    db: AsyncSession,
+    *,
+    enqueuer: JobEnqueuer,
+    older_than: timedelta,
+    limit: int = 500,
+) -> int:
+    """Re-enqueue events that were accepted but never finished (enqueue failed, worker died).
+
+    Safe to run while the original job is still queued or running: the deterministic job id
+    makes ARQ ignore the duplicate, and processing itself is idempotent per event.
+    """
+    cutoff = datetime.now(UTC) - older_than
+    stmt = (
+        select(WebhookEvent.id)
+        .where(
+            WebhookEvent.processing_status.in_(UNFINISHED_EVENT_STATUSES),
+            WebhookEvent.updated_at < cutoff,
+        )
+        .order_by(WebhookEvent.created_at.asc())
+        .limit(limit)
+    )
+    event_ids = list((await db.execute(stmt)).scalars().all())
+    requeued = 0
+    for event_id in event_ids:
+        if await enqueue_webhook_event(enqueuer, event_id):
+            requeued += 1
+    return requeued

@@ -49,6 +49,19 @@ class OfflineQueueStore:
                 (batch_type, json.dumps(payload)),
             )
 
+    def replace_inbound_snapshot(self, batch_type: str, chunks: list[dict[str, Any]]) -> None:
+        """Atomically replace all unsent batches of this type with a fresh full snapshot.
+
+        Each export is the complete Tally state, so older unsent snapshots are superseded;
+        keeping them would grow the queue without bound during a cloud outage.
+        """
+        with self._connect() as conn:
+            conn.execute("DELETE FROM inbound_batches WHERE batch_type = ?", (batch_type,))
+            conn.executemany(
+                "INSERT INTO inbound_batches (batch_type, payload_json) VALUES (?, ?)",
+                [(batch_type, json.dumps(chunk)) for chunk in chunks],
+            )
+
     def list_inbound_batches(self) -> list[tuple[int, str, dict[str, Any]]]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -63,13 +76,30 @@ class OfflineQueueStore:
             conn.execute("DELETE FROM inbound_batches WHERE id = ?", (batch_id,))
 
     def upsert_outbound_order(self, order: dict[str, Any]) -> str:
-        """Insert order if unseen; return local state so Tally writes are never duplicated."""
+        """Insert order if unseen; return local state so Tally writes are never duplicated.
+
+        An order whose failure was already reported to the cloud (acked without a voucher)
+        only comes back from the cloud once someone requeues it there, so it is reset to
+        ``queued`` for another write attempt. Orders written to Tally are never re-queued.
+        """
         order_ref = str(order["order_reference"])
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT state FROM outbound_orders WHERE order_reference = ?", (order_ref,)
+                "SELECT state, tally_voucher_id FROM outbound_orders WHERE order_reference = ?",
+                (order_ref,),
             ).fetchone()
             if row is not None:
+                if row["state"] == "acked" and row["tally_voucher_id"] is None:
+                    conn.execute(
+                        """
+                        UPDATE outbound_orders
+                        SET state = 'queued', payload_json = ?, error_message = NULL,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE order_reference = ?
+                        """,
+                        (json.dumps(order), order_ref),
+                    )
+                    return "queued"
                 return str(row["state"])
             conn.execute(
                 """

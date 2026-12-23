@@ -13,6 +13,10 @@ class TallyXMLError(RuntimeError):
     """Raised when TallyPrime is unreachable or rejects an XML import."""
 
 
+class TallyUnavailableError(TallyXMLError):
+    """TallyPrime is not reachable (closed, company not open, network). Transient: retry later."""
+
+
 @dataclass
 class TallyImportResult:
     created: int
@@ -254,10 +258,10 @@ class TallyXMLClient:
                         headers=headers,
                     )
         except httpx.HTTPError as exc:
-            raise TallyXMLError(f"TallyPrime unreachable: {exc}") from exc
+            raise TallyUnavailableError(f"TallyPrime unreachable: {exc}") from exc
 
         if resp.status_code >= 400:
-            raise TallyXMLError(f"TallyPrime HTTP error ({resp.status_code})")
+            raise TallyUnavailableError(f"TallyPrime HTTP error ({resp.status_code})")
         return resp.text
 
     async def export_stock_items(self) -> list[dict[str, Any]]:

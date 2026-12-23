@@ -2,9 +2,22 @@ from typing import Any
 
 import httpx
 
+# 4xx responses that can succeed on retry; any other 4xx means the request itself is bad.
+RETRYABLE_CLIENT_STATUSES = frozenset({401, 403, 408, 425, 429})
+
 
 class CloudSyncError(RuntimeError):
     """Raised when the Cloud Sync API is unreachable or returns an error."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+    @property
+    def is_permanent(self) -> bool:
+        """True when retrying the same request can never succeed (e.g. 422 validation error)."""
+        code = self.status_code
+        return code is not None and 400 <= code < 500 and code not in RETRYABLE_CLIENT_STATUSES
 
 
 class CloudSyncClient:
@@ -42,7 +55,10 @@ class CloudSyncClient:
             raise CloudSyncError(f"Cloud API unreachable: {exc}") from exc
 
         if resp.status_code >= 400:
-            raise CloudSyncError(f"Cloud API error ({resp.status_code}): {resp.text}")
+            raise CloudSyncError(
+                f"Cloud API error ({resp.status_code}): {resp.text}",
+                status_code=resp.status_code,
+            )
         return resp.json()
 
     async def heartbeat(self) -> dict[str, Any]:

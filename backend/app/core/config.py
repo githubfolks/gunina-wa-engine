@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     # Vector & operational defaults
     embedding_dimension: int = 768
     default_stale_sync_threshold_minutes: int = 5
+    # Country code prefixed to 10-digit local numbers (Tally ledgers rarely store it)
+    default_phone_country_code: str = Field(default="91", pattern=r"^\d{1,3}$")
+
+    # Webhook events stuck in queued/ready_for_ai longer than this are re-enqueued
+    stuck_webhook_event_minutes: int = 5
 
     # Meta WhatsApp Cloud API (configurable, never hardcoded)
     meta_graph_api_base_url: str = "https://graph.facebook.com"

@@ -1,4 +1,3 @@
-import re
 import uuid
 from datetime import UTC, datetime
 
@@ -10,7 +9,7 @@ from app.api.deps import get_current_user, require_roles
 from app.core.database import get_db
 from app.models.audit import AuditLog
 from app.models.catalog import Customer
-from app.models.order import Invoice, Order, Task, TaskStatus, TaskType
+from app.models.order import Invoice, Order, OrderStatus, Task, TaskStatus, TaskType
 from app.models.tenant import Tenant, User, UserRole
 from app.schemas.mobile import (
     CustomerLedgerRead,
@@ -20,6 +19,7 @@ from app.schemas.mobile import (
     TenantBrandingResponse,
 )
 from app.schemas.order import TaskRead
+from app.services.dealer_scope import dealer_customer_ids, is_dealer
 from app.services.media_storage import MediaStorage, get_media_storage
 
 router = APIRouter(tags=["mobile-companion"])
@@ -28,6 +28,18 @@ get_staff_user = require_roles(
     UserRole.ADMIN, UserRole.MANAGER, UserRole.SALES_REP, UserRole.DELIVERY_RIDER
 )
 get_ledger_viewer = require_roles(UserRole.ADMIN, UserRole.MANAGER, UserRole.SALES_REP)
+
+SUPERVISOR_ROLES = {UserRole.ADMIN.value, UserRole.MANAGER.value}
+
+# Fulfilment moves forward only. TallyPrime write-back is tracked separately in
+# erp_sync_status, so an order can be packed before (or after) it syncs to Tally.
+FULFILMENT_RANK = {
+    OrderStatus.CONFIRMED.value: 0,
+    OrderStatus.SYNCED_TO_TALLY.value: 0,
+    OrderStatus.PACKED.value: 1,
+    OrderStatus.DISPATCHED.value: 2,
+    OrderStatus.DELIVERED.value: 3,
+}
 
 
 @router.get("/mobile/branding/{tenant_slug}", response_model=TenantBrandingResponse)
@@ -77,26 +89,14 @@ async def list_customers(
     return [CustomerLedgerRead.model_validate(c) for c in customers]
 
 
-def _normalize_phone(phone: str) -> str:
-    return re.sub(r"\D", "", phone)
-
-
 @router.get("/invoices", response_model=list[InvoiceRead])
 async def list_invoices(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[InvoiceRead]:
     stmt = select(Invoice).where(Invoice.tenant_id == current_user.tenant_id)
-    if current_user.role == UserRole.DEALER.value:
-        user_digits = _normalize_phone(current_user.phone)
-        cust_rows = (
-            await db.execute(
-                select(Customer).where(Customer.tenant_id == current_user.tenant_id)
-            )
-        ).scalars().all()
-        matched_ids = [
-            c.id for c in cust_rows if _normalize_phone(c.whatsapp_phone) == user_digits
-        ]
+    if is_dealer(current_user):
+        matched_ids = await dealer_customer_ids(db, current_user)
         if not matched_ids:
             return []
         stmt = stmt.where(Invoice.customer_id.in_(matched_ids))
@@ -123,18 +123,8 @@ async def download_invoice_pdf(
     if inv is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
 
-    if current_user.role == UserRole.DEALER.value:
-        customer = (
-            await db.execute(
-                select(Customer).where(
-                    Customer.id == inv.customer_id,
-                    Customer.tenant_id == current_user.tenant_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if customer is None or _normalize_phone(customer.whatsapp_phone) != _normalize_phone(
-            current_user.phone
-        ):
+    if is_dealer(current_user):
+        if inv.customer_id not in await dealer_customer_ids(db, current_user):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
 
     try:
@@ -161,10 +151,13 @@ async def update_operational_task_status(
 ) -> TaskRead:
     task = (
         await db.execute(
-            select(Task).where(
+            select(Task)
+            .where(
                 Task.id == task_id,
                 Task.tenant_id == current_user.tenant_id,
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if task is None:
@@ -176,6 +169,42 @@ async def update_operational_task_status(
             detail="Use /approve or /reject for credit approval tasks",
         )
 
+    if current_user.role not in SUPERVISOR_ROLES:
+        assigned_elsewhere = (
+            task.assigned_user_id is not None and task.assigned_user_id != current_user.id
+        )
+        if current_user.role != task.assigned_role or assigned_elsewhere:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This task is not assigned to you",
+            )
+
+    if task.status != TaskStatus.OPEN.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Task is already {task.status}",
+        )
+
+    if payload.order_status:
+        order = (
+            await db.execute(
+                select(Order)
+                .where(
+                    Order.id == task.order_id,
+                    Order.tenant_id == current_user.tenant_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        current_rank = FULFILMENT_RANK.get(order.status)
+        if current_rank is None or FULFILMENT_RANK[payload.order_status] <= current_rank:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot move order from {order.status} to {payload.order_status}",
+            )
+        order.status = payload.order_status
+
     now = datetime.now(UTC)
     task.status = TaskStatus.COMPLETED.value
     task.acted_by = current_user.id
@@ -184,17 +213,6 @@ async def update_operational_task_status(
         task.proof_of_delivery_url = payload.proof_of_delivery_url
     if payload.notes:
         task.notes = payload.notes
-
-    if payload.order_status:
-        order = (
-            await db.execute(
-                select(Order).where(
-                    Order.id == task.order_id,
-                    Order.tenant_id == current_user.tenant_id,
-                )
-            )
-        ).scalar_one()
-        order.status = payload.order_status
 
     db.add(
         AuditLog(

@@ -25,6 +25,18 @@ from app.services.rag_service import resolve_catalog_item
 
 TWO_PLACES = Decimal("0.01")
 
+# Orders that are live but not yet in TallyPrime's ledger, so they must count towards exposure.
+# Fulfilment can run ahead of the Tally write-back (an order may be packed before it syncs).
+OPEN_EXPOSURE_STATUSES = frozenset(
+    {
+        OrderStatus.PENDING_APPROVAL.value,
+        OrderStatus.CONFIRMED.value,
+        OrderStatus.PACKED.value,
+        OrderStatus.DISPATCHED.value,
+        OrderStatus.DELIVERED.value,
+    }
+)
+
 
 def _money(value: Decimal) -> Decimal:
     return value.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
@@ -136,7 +148,7 @@ async def calculate_effective_exposure(
     open_orders_stmt = select(func.coalesce(func.sum(Order.total_amount), Decimal("0.00"))).where(
         Order.tenant_id == tenant_id,
         Order.customer_id == customer.id,
-        Order.status.in_([OrderStatus.PENDING_APPROVAL.value, OrderStatus.CONFIRMED.value]),
+        Order.status.in_(sorted(OPEN_EXPOSURE_STATUSES)),
         Order.erp_sync_status != ErpSyncStatus.SYNCED.value,
     )
     open_orders_total = (await db.execute(open_orders_stmt)).scalar_one()
@@ -167,7 +179,12 @@ async def finalize_confirmed_order(
     priced_draft: PricedDraftResult,
     raw_input_media_urls: list[str] | None = None,
 ) -> FinalizedOrderResult:
-    """Create order + items + mobile task atomically, enforcing BR-01, BR-02, BR-03."""
+    """Create order + items + mobile task, enforcing BR-01, BR-02, BR-03.
+
+    Only flushes: the caller owns the transaction so the order commits atomically with the
+    conversation reset and the webhook event being marked processed. The caller must hold the
+    customer's conversation row lock so concurrent orders cannot both pass the credit check.
+    """
     if not priced_draft.priced_items:
         raise ValueError("Cannot finalize an order with zero verified items")
     if priced_draft.unmapped_items:
@@ -261,9 +278,7 @@ async def finalize_confirmed_order(
             },
         )
     )
-    await db.commit()
-    await db.refresh(order)
-    await db.refresh(task)
+    await db.flush()
     return FinalizedOrderResult(
         order=order,
         task=task,
@@ -279,10 +294,15 @@ async def approve_credit_task(
     notes: str | None = None,
 ) -> tuple[Task, Order]:
     """Approve a BR-02 pending-approval task and release the order for TallyPrime write-back."""
-    task_stmt = select(Task).where(
-        Task.id == task_id,
-        Task.tenant_id == actor.tenant_id,
-        Task.task_type == TaskType.CREDIT_APPROVAL.value,
+    task_stmt = (
+        select(Task)
+        .where(
+            Task.id == task_id,
+            Task.tenant_id == actor.tenant_id,
+            Task.task_type == TaskType.CREDIT_APPROVAL.value,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     task = (await db.execute(task_stmt)).scalar_one_or_none()
     if task is None:
@@ -315,12 +335,16 @@ async def approve_credit_task(
     order.approved_by = actor.id
     order.approved_at = now
 
+    customer = (
+        await db.execute(select(Customer).where(Customer.id == order.customer_id))
+    ).scalar_one()
     db.add(
         Task(
             tenant_id=actor.tenant_id,
             order_id=order.id,
             task_type=TaskType.DISPATCH.value,
             assigned_role=UserRole.SALES_REP.value,
+            assigned_user_id=customer.assigned_sales_rep_id,
             status=TaskStatus.OPEN.value,
         )
     )
@@ -353,10 +377,15 @@ async def reject_credit_task(
     notes: str | None = None,
 ) -> tuple[Task, Order]:
     """Reject a BR-02 pending-approval task; order stays blocked from TallyPrime write-back."""
-    task_stmt = select(Task).where(
-        Task.id == task_id,
-        Task.tenant_id == actor.tenant_id,
-        Task.task_type == TaskType.CREDIT_APPROVAL.value,
+    task_stmt = (
+        select(Task)
+        .where(
+            Task.id == task_id,
+            Task.tenant_id == actor.tenant_id,
+            Task.task_type == TaskType.CREDIT_APPROVAL.value,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     task = (await db.execute(task_stmt)).scalar_one_or_none()
     if task is None:
