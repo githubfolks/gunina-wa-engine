@@ -40,7 +40,9 @@ IMPORT_REJECTED = (
 def _stock_xml(count: int) -> str:
     items = "".join(
         f'<STOCKITEM NAME="Item {i}"><PARTNO>SKU-{i}</PARTNO><BASEUNITS>PCS</BASEUNITS>'
-        f"<CLOSINGBALANCE>5 PCS</CLOSINGBALANCE><STANDARDPRICE>10.00/PCS</STANDARDPRICE>"
+        "<CLOSINGBALANCE>5 PCS</CLOSINGBALANCE>"
+        "<STANDARDPRICELIST.LIST><DATE>20240401</DATE><RATE>10.00/PCS</RATE>"
+        "</STANDARDPRICELIST.LIST>"
         "</STOCKITEM>"
         for i in range(count)
     )

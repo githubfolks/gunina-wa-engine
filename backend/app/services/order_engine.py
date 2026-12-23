@@ -101,6 +101,10 @@ async def price_draft_items(
         if item is None:
             unmapped.append(req.raw_item_name)
             continue
+        if Decimal(item.base_price) <= 0:
+            # No selling rate set in Tally: never quote or order an item at Rs.0.
+            unmapped.append(f"{req.raw_item_name} (price not available)")
+            continue
 
         unit_price = _money(Decimal(item.base_price))
         line_total = _money(Decimal(req.quantity) * unit_price)

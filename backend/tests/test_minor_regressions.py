@@ -504,3 +504,26 @@ async def test_job_enqueuer_reuses_one_redis_pool(monkeypatch: pytest.MonkeyPatc
     assert len(created) == 1
     await queue_module.close_job_pool()
     assert created[0].closed is True  # type: ignore[attr-defined]
+
+
+# ------------------------------------------------------------ zero-price items
+
+
+async def test_item_without_a_tally_price_is_never_quoted_or_ordered_at_zero(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    tenant, customer, item = await _seed_ghee_customer(db_session, "zero-price")
+    item.base_price = Decimal("0.00")
+    await db_session.commit()
+
+    event = _text_event(tenant, "wamid.ZERO", customer.whatsapp_phone)
+    db_session.add(event)
+    await db_session.commit()
+    outcome = await process_ready_webhook_event(
+        db_session, webhook_event_id=event.id, stt_provider=StubSTT(),
+        extraction_provider=StubExtractor(PLACE_GHEE), storage=LocalMediaStorage(tmp_path),
+    )
+    assert "price not available" in outcome.reply_text
+    assert outcome.escalated is True
+    assert outcome.conversation_state != "awaiting_confirmation"
+    assert (await db_session.execute(select(Order))).scalars().all() == []
