@@ -1,0 +1,129 @@
+import { APP_CONFIG } from "../config/env";
+import type {
+  CustomerLedger,
+  InvoiceItem,
+  OrderItemSummary,
+  TaskItem,
+  TenantBranding,
+  TokenPair,
+  UserProfile,
+} from "../types/api";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request<T>(
+  path: string,
+  options: {
+    method?: "GET" | "POST" | "PATCH" | "PUT";
+    token?: string | null;
+    body?: unknown;
+  } = {}
+): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (options.token) {
+    headers.Authorization = `Bearer ${options.token}`;
+  }
+
+  const resp = await fetch(`${APP_CONFIG.apiBaseUrl}${path}`, {
+    method: options.method ?? "GET",
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  if (!resp.ok) {
+    let detail = `Request failed (${resp.status})`;
+    try {
+      const errBody = (await resp.json()) as { detail?: string };
+      if (errBody.detail) {
+        detail = errBody.detail;
+      }
+    } catch {
+      // keep default message
+    }
+    throw new ApiError(detail, resp.status);
+  }
+
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  return (await resp.json()) as T;
+}
+
+export const apiClient = {
+  getBranding: (tenantSlug: string) =>
+    request<TenantBranding>(`/mobile/branding/${encodeURIComponent(tenantSlug)}`),
+
+  login: (tenantSlug: string, email: string, password: string) =>
+    request<TokenPair>("/auth/login", {
+      method: "POST",
+      body: { tenant_slug: tenantSlug, email, password },
+    }),
+
+  me: (token: string) => request<UserProfile>("/auth/me", { token }),
+
+  registerDeviceToken: (token: string, fcmToken: string) =>
+    request<void>("/mobile/device-tokens", {
+      method: "POST",
+      token,
+      body: { fcm_token: fcmToken },
+    }),
+
+  listOrders: (token: string, status?: string) =>
+    request<OrderItemSummary[]>(
+      status ? `/orders?status=${encodeURIComponent(status)}` : "/orders",
+      { token }
+    ),
+
+  listTasks: (token: string, params?: { task_type?: string; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.task_type) qs.set("task_type", params.task_type);
+    if (params?.status) qs.set("status", params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<TaskItem[]>(`/tasks${suffix}`, { token });
+  },
+
+  approveCreditTask: (token: string, taskId: string, notes?: string) =>
+    request<{ task: TaskItem; order: OrderItemSummary }>(`/tasks/${taskId}/approve`, {
+      method: "POST",
+      token,
+      body: notes ? { notes } : {},
+    }),
+
+  rejectCreditTask: (token: string, taskId: string, notes?: string) =>
+    request<{ task: TaskItem; order: OrderItemSummary }>(`/tasks/${taskId}/reject`, {
+      method: "POST",
+      token,
+      body: notes ? { notes } : {},
+    }),
+
+  completeOperationalTask: (
+    token: string,
+    taskId: string,
+    orderStatus?: "packed" | "dispatched" | "delivered",
+    proofOfDeliveryUrl?: string
+  ) =>
+    request<TaskItem>(`/tasks/${taskId}/status`, {
+      method: "PATCH",
+      token,
+      body: {
+        status: "completed",
+        order_status: orderStatus,
+        proof_of_delivery_url: proofOfDeliveryUrl,
+      },
+    }),
+
+  listCustomers: (token: string) => request<CustomerLedger[]>("/customers", { token }),
+
+  listInvoices: (token: string) => request<InvoiceItem[]>("/invoices", { token }),
+
+  invoiceDownloadUrl: (invoiceId: string) =>
+    `${APP_CONFIG.apiBaseUrl}/invoices/${invoiceId}/download`,
+};

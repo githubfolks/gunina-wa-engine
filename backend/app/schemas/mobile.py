@@ -1,0 +1,46 @@
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class TenantBrandingResponse(BaseModel):
+    tenant_slug: str
+    tenant_name: str
+    branding: dict[str, Any]
+
+
+class RegisterDeviceTokenRequest(BaseModel):
+    fcm_token: str = Field(..., min_length=10, max_length=512)
+
+
+class CustomerLedgerRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    whatsapp_phone: str
+    name: str
+    tally_ledger_name: str | None
+    credit_limit: Decimal
+    ledger_balance: Decimal
+    last_synced_at: datetime | None
+
+
+class InvoiceRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    customer_id: uuid.UUID
+    order_id: uuid.UUID | None
+    tally_voucher_no: str
+    invoice_date: date
+    amount: Decimal
+
+
+class TaskStatusUpdateRequest(BaseModel):
+    status: Literal["completed"]
+    order_status: Literal["packed", "dispatched", "delivered"] | None = None
+    proof_of_delivery_url: str | None = Field(default=None, max_length=512)
+    notes: str | None = Field(default=None, max_length=500)
