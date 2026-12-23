@@ -23,13 +23,13 @@ Per client:
       `whatsapp_business_messaging` and `whatsapp_business_management`. Temporary 24-hour tokens
       will stop the bot overnight.
 - [ ] **[setup]** Choose a webhook **verify token** and copy the app's **App secret**.
-- [ ] **[setup]** Save all four with `PUT /api/v1/admin/whatsapp-config` (stored encrypted).
+- [ ] **[setup]** Save all four in the admin console (*WhatsApp → Connection*; stored encrypted).
 - [ ] **[setup]** In the Meta app, set the webhook callback URL to
       `https://<api-domain>/api/v1/webhooks/whatsapp/<tenant_slug>`, verify it, and subscribe
       to the **messages** field.
 - [ ] **[setup]** Create and get approval for the order-update template
       (see [WHATSAPP_ORDER_UPDATE_TEMPLATE.md](WHATSAPP_ORDER_UPDATE_TEMPLATE.md)), then save it
-      with `PUT /api/v1/admin/whatsapp-templates`. Without it, updates sent more than 24h after
+      in the admin console (*WhatsApp → Order update template*). Without it, updates sent more than 24h after
       the customer's last message are skipped (and logged).
 - [ ] **[verify]** End to end with a real phone: text, voice note, image, YES confirmation,
       approval message after 24h (template path).

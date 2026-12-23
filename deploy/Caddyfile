@@ -1,0 +1,10 @@
+# TLS front door (docker compose --profile tls up -d). Caddy gets and renews a Let's Encrypt
+# certificate for $DOMAIN automatically; ports 80 and 443 must reach this server.
+{$DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	reverse_proxy admin:8080
+}

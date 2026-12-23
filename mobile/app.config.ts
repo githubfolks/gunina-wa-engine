@@ -5,6 +5,17 @@ export default () => ({
     version: "0.1.0",
     orientation: "portrait",
     userInterfaceStyle: "automatic",
+    // White-label builds set these per client; EAS needs them to build and to send pushes.
+    owner: process.env.EXPO_OWNER || undefined,
+    ios: {
+      bundleIdentifier: process.env.EXPO_PUBLIC_IOS_BUNDLE_ID || "in.gunina.companion",
+      supportsTablet: false,
+    },
+    android: {
+      package: process.env.EXPO_PUBLIC_ANDROID_PACKAGE || "in.gunina.companion",
+      // Firebase config for FCM push (download from the Firebase console; not committed).
+      googleServicesFile: process.env.GOOGLE_SERVICES_JSON || undefined,
+    },
     plugins: ["expo-secure-store", "expo-notifications"],
     extra: {
       apiBaseUrl: process.env.EXPO_PUBLIC_API_BASE_URL || "http://localhost:8000/api/v1",

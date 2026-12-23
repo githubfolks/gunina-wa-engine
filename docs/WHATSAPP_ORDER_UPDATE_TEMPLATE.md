@@ -33,15 +33,11 @@ Submit it and wait for Meta's approval (usually minutes, sometimes up to a day).
 
 ## 2. Tell Gunina the template name
 
-A tenant admin sets it once:
+A tenant admin sets it once in the admin console: **WhatsApp → Order update template**, with
+the name exactly as approved (e.g. `order_update`) and its language code (e.g. `en`).
 
-```http
-PUT /api/v1/admin/whatsapp-templates
-Authorization: Bearer <admin access token>
-Content-Type: application/json
-
-{"order_update_template": "order_update", "template_language": "en"}
-```
+(API: `PUT /api/v1/admin/whatsapp-templates` with
+`{"order_update_template": "order_update", "template_language": "en"}`.)
 
 `GET /api/v1/admin/whatsapp-config` shows the current setting. Send
 `"order_update_template": null` to stop using a template.
