@@ -155,8 +155,14 @@ class MetaWhatsAppClient:
         *,
         access_token: str,
         media_id: str,
+        max_bytes: int | None = None,
     ) -> tuple[bytes, str]:
-        """2-step Meta media retrieval: lookup temporary URL, then download binary."""
+        """2-step Meta media retrieval: lookup temporary URL, then download binary.
+
+        The download is streamed and aborted once it passes ``max_bytes`` (default
+        ``media_max_download_bytes``), so a huge upload cannot exhaust worker memory.
+        """
+        limit = max_bytes or get_settings().media_max_download_bytes
         meta_resp = await self._request(
             "GET",
             self._url(media_id),
@@ -167,6 +173,31 @@ class MetaWhatsAppClient:
         mime_type = meta_json.get("mime_type", "application/octet-stream")
         if not media_url:
             raise WhatsAppAPIError("Meta media lookup response missing temporary URL")
+        declared = meta_json.get("file_size")
+        if isinstance(declared, int | str) and str(declared).isdigit() and int(declared) > limit:
+            raise WhatsAppAPIError(f"Media is {declared} bytes, over the {limit}-byte limit")
 
-        binary_resp = await self._request("GET", media_url, access_token=access_token)
-        return binary_resp.content, str(mime_type)
+        headers = {"Authorization": f"Bearer {access_token}"}
+        if self._external_client is not None:
+            data = await self._stream_capped(self._external_client, media_url, headers, limit)
+        else:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                data = await self._stream_capped(client, media_url, headers, limit)
+        return data, str(mime_type)
+
+    async def _stream_capped(
+        self, client: httpx.AsyncClient, url: str, headers: dict[str, str], limit: int
+    ) -> bytes:
+        async with client.stream("GET", url, headers=headers, timeout=self.timeout_seconds) as resp:
+            if resp.status_code >= 400:
+                raise WhatsAppAPIError(
+                    f"Meta Cloud API error ({resp.status_code})", status_code=resp.status_code
+                )
+            chunks: list[bytes] = []
+            received = 0
+            async for chunk in resp.aiter_bytes():
+                received += len(chunk)
+                if received > limit:
+                    raise WhatsAppAPIError(f"Media download exceeded the {limit}-byte limit")
+                chunks.append(chunk)
+        return b"".join(chunks)

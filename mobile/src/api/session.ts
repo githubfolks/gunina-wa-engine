@@ -22,6 +22,7 @@ export interface Tokens {
 }
 
 export type RefreshFn = (refreshToken: string) => Promise<Tokens>;
+export type RevokeFn = (refreshToken: string) => Promise<void>;
 
 export class SessionExpiredError extends Error {
   constructor() {
@@ -44,15 +45,19 @@ export class AuthSession {
   private readonly refreshFn: RefreshFn;
   private readonly onExpired: () => void;
   private readonly onTokens: (tokens: Tokens | null) => void;
+  private readonly revokeFn: RevokeFn | null;
 
   constructor(options: {
     storage: SessionStorage;
     refresh: RefreshFn;
     onExpired: () => void;
     onTokens?: (tokens: Tokens | null) => void;
+    /** Server-side logout; called best-effort with the refresh token on signOut(). */
+    revoke?: RevokeFn;
   }) {
     this.storage = options.storage;
     this.refreshFn = options.refresh;
+    this.revokeFn = options.revoke ?? null;
     this.onExpired = options.onExpired;
     this.onTokens = options.onTokens ?? (() => undefined);
   }
@@ -80,6 +85,22 @@ export class AuthSession {
       }
       // On network errors keep the saved session so the next launch can try again.
       return null;
+    }
+  }
+
+  /**
+   * User-initiated sign-out. Local state is always cleared, even offline; the server is then
+   * asked to revoke the refresh token so a copy of it (backup, stolen device) stops working.
+   */
+  async signOut(): Promise<void> {
+    const refreshToken = this.tokens?.refreshToken ?? (await this.storage.load())?.refreshToken;
+    await this.end();
+    if (refreshToken && this.revokeFn) {
+      try {
+        await this.revokeFn(refreshToken);
+      } catch {
+        // Unreachable server: the token still expires on its own.
+      }
     }
   }
 

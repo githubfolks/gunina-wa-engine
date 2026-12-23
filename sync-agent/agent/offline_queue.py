@@ -78,9 +78,10 @@ class OfflineQueueStore:
     def upsert_outbound_order(self, order: dict[str, Any]) -> str:
         """Insert order if unseen; return local state so Tally writes are never duplicated.
 
-        An order whose failure was already reported to the cloud (acked without a voucher)
-        only comes back from the cloud once someone requeues it there, so it is reset to
-        ``queued`` for another write attempt. Orders written to Tally are never re-queued.
+        An order whose failure was already reported to the cloud (acked, or ack rejected,
+        without a voucher) only comes back from the cloud once someone requeues it there,
+        so it is reset to ``queued`` for another write attempt. Orders written to Tally
+        are never re-queued.
         """
         order_ref = str(order["order_reference"])
         with self._connect() as conn:
@@ -89,7 +90,7 @@ class OfflineQueueStore:
                 (order_ref,),
             ).fetchone()
             if row is not None:
-                if row["state"] == "acked" and row["tally_voucher_id"] is None:
+                if row["state"] in ("acked", "ack_rejected") and row["tally_voucher_id"] is None:
                     conn.execute(
                         """
                         UPDATE outbound_orders
@@ -165,6 +166,20 @@ class OfflineQueueStore:
                 WHERE order_reference = ?
                 """,
                 (order_reference,),
+            )
+
+    def mark_ack_rejected(self, order_reference: str, error_message: str) -> None:
+        """The cloud permanently refused this ACK (e.g. order cancelled meanwhile, or a
+        different voucher already recorded). Retrying cannot succeed, so stop sending it;
+        the local row keeps the voucher id for a human to reconcile."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE outbound_orders
+                SET state = 'ack_rejected', error_message = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE order_reference = ?
+                """,
+                (error_message, order_reference),
             )
 
     def list_pending_outbound(self) -> list[dict[str, Any]]:

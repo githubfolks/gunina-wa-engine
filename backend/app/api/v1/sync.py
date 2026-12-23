@@ -36,6 +36,7 @@ async def sync_heartbeat(
     db: AsyncSession = Depends(get_db),
 ) -> SyncAgentRead:
     agent.last_heartbeat_at = datetime.now(UTC)
+    agent.stale_alert_sent_at = None  # back online: re-arm the stale-agent alert
     await db.commit()
     await db.refresh(agent)
     return SyncAgentRead.model_validate(agent)

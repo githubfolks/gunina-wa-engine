@@ -607,7 +607,8 @@ async def test_webhook_survives_enqueue_failure_and_sweeper_requeues_stuck_event
     body = json.dumps(
         {
             "object": "whatsapp_business_account",
-            "entry": [{"id": "WABA", "changes": [{"field": "messages", "value": {"messages": [
+            "entry": [{"id": "WABA", "changes": [{"field": "messages", "value": {
+                "metadata": {"phone_number_id": "109876543210"}, "messages": [
                 {"from": "919811112222", "id": "wamid.REDIS_DOWN", "type": "text",
                  "text": {"body": "2 tin ghee"}}
             ]}}]}],

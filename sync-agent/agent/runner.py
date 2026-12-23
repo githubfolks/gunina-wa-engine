@@ -41,6 +41,7 @@ class SyncCycleReport:
     inbound_batches_dropped: int = 0
     inbound_export_errors: int = 0
     outbound_needs_review: int = 0
+    outbound_ack_rejected: int = 0
 
 
 async def run_sync_cycle(
@@ -159,11 +160,14 @@ async def run_sync_cycle(
                 queue.mark_outbound_acked(order_ref)
                 report.outbound_acked += 1
             except CloudSyncError as exc:
-                logger.warning(
-                    "Cloud ACK failed for %s (will retry without re-writing Tally): %s",
-                    order_ref,
-                    exc,
-                )
+                if exc.is_permanent:
+                    _reject_ack(queue, report, order_ref, exc)
+                else:
+                    logger.warning(
+                        "Cloud ACK failed for %s (will retry without re-writing Tally): %s",
+                        order_ref,
+                        exc,
+                    )
         elif state == "failed":
             try:
                 await cloud.ack_outbound_order(
@@ -173,9 +177,25 @@ async def run_sync_cycle(
                 )
                 queue.mark_outbound_acked(order_ref)
             except CloudSyncError as exc:
-                logger.warning("Cloud failure-ACK failed for %s: %s", order_ref, exc)
+                if exc.is_permanent:
+                    _reject_ack(queue, report, order_ref, exc)
+                else:
+                    logger.warning("Cloud failure-ACK failed for %s: %s", order_ref, exc)
 
     return report
+
+
+def _reject_ack(
+    queue: OfflineQueueStore, report: SyncCycleReport, order_ref: str, exc: CloudSyncError
+) -> None:
+    logger.error(
+        "Cloud permanently rejected the ACK for %s; it will not be retried and needs "
+        "manual reconciliation: %s",
+        order_ref,
+        exc,
+    )
+    queue.mark_ack_rejected(order_ref, f"ACK rejected by cloud: {exc}")
+    report.outbound_ack_rejected += 1
 
 
 async def run_forever() -> None:

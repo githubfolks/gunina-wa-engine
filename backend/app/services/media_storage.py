@@ -19,7 +19,8 @@ class LocalMediaStorage:
     def _safe_path(self, key: str) -> Path:
         clean_key = key.lstrip("/")
         target = (self.base_dir / clean_key).resolve()
-        if not str(target).startswith(str(self.base_dir)):
+        # A string prefix check would let "media" accept a sibling "media-evil/..." path.
+        if not target.is_relative_to(self.base_dir.resolve()):
             raise ValueError("Invalid media object key (path traversal blocked)")
         return target
 

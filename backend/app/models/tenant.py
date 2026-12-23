@@ -1,9 +1,10 @@
+import uuid
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, UniqueConstraint
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TenantScopedMixin, TimestampMixin, UUIDPrimaryKeyMixin
@@ -76,3 +77,26 @@ class SyncAgent(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
     is_revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Set when admins were alerted that this agent went stale; cleared on the next heartbeat
+    # so each outage alerts exactly once.
+    stale_alert_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class RefreshToken(TenantScopedMixin, TimestampMixin, Base):
+    """Server-side record of an issued refresh token (id = the JWT's jti).
+
+    Refreshing rotates the token (old row revoked, new row issued); presenting a token that
+    was already rotated away means it leaked, so the user's whole token family is revoked.
+    """
+
+    __tablename__ = "refresh_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    replaced_by_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)

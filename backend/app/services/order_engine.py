@@ -292,8 +292,10 @@ async def approve_credit_task(
     actor: User,
     task_id: uuid.UUID,
     notes: str | None = None,
-) -> tuple[Task, Order]:
-    """Approve a BR-02 pending-approval task and release the order for TallyPrime write-back."""
+) -> tuple[Task, Order, Task]:
+    """Approve a BR-02 pending-approval task and release the order for TallyPrime write-back.
+
+    Returns (approval task, order, new dispatch task)."""
     task_stmt = (
         select(Task)
         .where(
@@ -338,16 +340,15 @@ async def approve_credit_task(
     customer = (
         await db.execute(select(Customer).where(Customer.id == order.customer_id))
     ).scalar_one()
-    db.add(
-        Task(
-            tenant_id=actor.tenant_id,
-            order_id=order.id,
-            task_type=TaskType.DISPATCH.value,
-            assigned_role=UserRole.SALES_REP.value,
-            assigned_user_id=customer.assigned_sales_rep_id,
-            status=TaskStatus.OPEN.value,
-        )
+    dispatch_task = Task(
+        tenant_id=actor.tenant_id,
+        order_id=order.id,
+        task_type=TaskType.DISPATCH.value,
+        assigned_role=UserRole.SALES_REP.value,
+        assigned_user_id=customer.assigned_sales_rep_id,
+        status=TaskStatus.OPEN.value,
     )
+    db.add(dispatch_task)
     db.add(
         AuditLog(
             tenant_id=actor.tenant_id,
@@ -366,7 +367,7 @@ async def approve_credit_task(
     await db.commit()
     await db.refresh(task)
     await db.refresh(order)
-    return task, order
+    return task, order, dispatch_task
 
 
 async def reject_credit_task(

@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.core.database import engine
 from app.core.logging import configure_logging
 from app.core.rate_limit import RateLimitMiddleware
+from app.services.queue import close_job_pool
 
 
 @asynccontextmanager
@@ -16,6 +17,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     configure_logging(settings.log_level)
     yield
+    await close_job_pool()
     await engine.dispose()
 
 

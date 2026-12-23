@@ -1,10 +1,11 @@
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import jwt
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -115,3 +116,24 @@ async def get_current_sync_agent(
             detail="Invalid or revoked sync agent token",
         )
     return agent
+
+
+DEFAULT_PAGE_SIZE = 100
+MAX_PAGE_SIZE = 500
+
+
+@dataclass(frozen=True)
+class Page:
+    limit: int
+    offset: int
+
+    def apply(self, stmt: Select, tiebreaker: object) -> Select:
+        """Add a unique tiebreaker so rows never repeat or vanish across pages, then slice."""
+        return stmt.order_by(tiebreaker).limit(self.limit).offset(self.offset)
+
+
+def get_page(
+    limit: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    offset: int = Query(default=0, ge=0),
+) -> Page:
+    return Page(limit=limit, offset=offset)

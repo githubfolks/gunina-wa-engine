@@ -22,11 +22,16 @@ from app.models.order import Conversation, ConversationState, WebhookEvent
 from app.models.tenant import Tenant
 from app.schemas.ai import AIExtractionResult, CustomerIntent, ExtractedLineItem
 from app.services.media_storage import MediaStorage, get_media_storage
+from app.services.notification_service import (
+    notify_credit_approval_needed,
+    notify_dispatch_task,
+)
 from app.services.order_engine import (
     PricedDraftResult,
     finalize_confirmed_order,
     price_draft_items,
 )
+from app.services.push_service import PushProvider
 from app.services.rag_service import search_catalog_items, search_store_policies
 
 logger = logging.getLogger(__name__)
@@ -45,6 +50,10 @@ class OrchestrationOutcome:
     requires_credit_approval: bool = False
     escalated: bool = False
     already_processed: bool = False
+    # Set when an order was created, so staff can be notified after commit.
+    task_id: uuid.UUID | None = None
+    task_assigned_user_id: uuid.UUID | None = None
+    order_total: Decimal | None = None
 
 
 def _format_confirmation_summary(priced: PricedDraftResult) -> str:
@@ -115,6 +124,7 @@ async def process_ready_webhook_event(
     storage: MediaStorage | None = None,
     wa_client: MetaWhatsAppClient | None = None,
     final_attempt: bool = True,
+    push_provider: PushProvider | None = None,
 ) -> OrchestrationOutcome:
     """Execute Layer 2 multimodal parsing, RAG grounding, and deterministic order transitions.
 
@@ -215,7 +225,37 @@ async def process_ready_webhook_event(
     await db.commit()
 
     await _send_reply_if_configured(tenant, customer.whatsapp_phone, outcome.reply_text, wa_client)
+    await _notify_staff_of_new_order(db, push_provider, tenant_id=tenant.id, outcome=outcome)
     return outcome
+
+
+async def _notify_staff_of_new_order(
+    db: AsyncSession,
+    provider: PushProvider | None,
+    *,
+    tenant_id: uuid.UUID,
+    outcome: OrchestrationOutcome,
+) -> None:
+    if outcome.order_reference is None or outcome.task_id is None:
+        return
+    if outcome.requires_credit_approval:
+        await notify_credit_approval_needed(
+            db,
+            provider,
+            tenant_id=tenant_id,
+            order_reference=outcome.order_reference,
+            total_amount=outcome.order_total or Decimal("0"),
+            task_id=outcome.task_id,
+        )
+    else:
+        await notify_dispatch_task(
+            db,
+            provider,
+            tenant_id=tenant_id,
+            order_reference=outcome.order_reference,
+            task_id=outcome.task_id,
+            assigned_user_id=outcome.task_assigned_user_id,
+        )
 
 
 def is_retryable_ai_error(exc: BaseException) -> bool:
@@ -435,6 +475,9 @@ async def _apply_state_transition(
             conversation_state=conv.state,
             order_reference=finalized.order.order_reference,
             requires_credit_approval=finalized.requires_credit_approval,
+            task_id=finalized.task.id,
+            task_assigned_user_id=finalized.task.assigned_user_id,
+            order_total=finalized.order.total_amount,
         )
 
     if extraction.intent == CustomerIntent.PLACE_ORDER and extraction.items:

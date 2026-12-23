@@ -114,6 +114,7 @@ async def test_webhook_ingests_multimodal_messages_and_enforces_idempotency(
                     {
                         "field": "messages",
                         "value": {
+                            "metadata": {"phone_number_id": "109876543210"},
                             "messages": [
                                 {
                                     "from": "919811112222",
