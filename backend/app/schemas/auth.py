@@ -29,6 +29,19 @@ class UserCreateRequest(BaseModel):
     role: UserRole
 
 
+class UserUpdateRequest(BaseModel):
+    """Fields left out are unchanged."""
+
+    full_name: str | None = Field(default=None, min_length=2, max_length=200)
+    phone: str | None = Field(default=None, min_length=8, max_length=32)
+    role: UserRole | None = None
+    is_active: bool | None = None
+
+
+class PasswordResetRequest(BaseModel):
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
 class UserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

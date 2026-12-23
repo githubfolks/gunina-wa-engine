@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import (
     Page,
     bearer_scheme,
+    get_current_approver,
     get_current_user,
     get_page,
     load_active_user_from_claims,
@@ -29,6 +30,7 @@ from app.models.catalog import Customer
 from app.models.order import Invoice, Order, OrderStatus, Task, TaskStatus, TaskType
 from app.models.tenant import Tenant, User, UserRole
 from app.schemas.mobile import (
+    AssignSalesRepRequest,
     CustomerLedgerRead,
     InvoiceDownloadLink,
     InvoiceRead,
@@ -128,6 +130,72 @@ async def list_customers(
     )
     customers = (await db.execute(stmt)).scalars().all()
     return [CustomerLedgerRead.model_validate(c) for c in customers]
+
+
+@router.put("/customers/{customer_id}/sales-rep", response_model=CustomerLedgerRead)
+async def assign_sales_rep(
+    customer_id: uuid.UUID,
+    payload: AssignSalesRepRequest,
+    current_user: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+) -> CustomerLedgerRead:
+    """Assign (or with null, unassign) the customer's sales rep. Their open dispatch and
+    escalation tasks move to the new rep."""
+    customer = (
+        await db.execute(
+            select(Customer)
+            .where(Customer.id == customer_id, Customer.tenant_id == current_user.tenant_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if customer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    if payload.sales_rep_id is not None:
+        rep = (
+            await db.execute(
+                select(User.id).where(
+                    User.id == payload.sales_rep_id,
+                    User.tenant_id == current_user.tenant_id,
+                    User.role == UserRole.SALES_REP.value,
+                    User.is_active.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if rep is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="sales_rep_id must be an active sales rep in this tenant",
+            )
+
+    before = str(customer.assigned_sales_rep_id) if customer.assigned_sales_rep_id else None
+    customer.assigned_sales_rep_id = payload.sales_rep_id
+    await db.execute(
+        update(Task)
+        .where(
+            Task.tenant_id == current_user.tenant_id,
+            Task.customer_id == customer.id,
+            Task.status == TaskStatus.OPEN.value,
+            Task.task_type.in_([TaskType.DISPATCH.value, TaskType.ESCALATION.value]),
+        )
+        .values(assigned_user_id=payload.sales_rep_id)
+    )
+    db.add(
+        AuditLog(
+            tenant_id=current_user.tenant_id,
+            actor_type="user",
+            actor_id=str(current_user.id),
+            action="customer.sales_rep_assigned",
+            entity_type="customer",
+            entity_id=str(customer.id),
+            before_state={"assigned_sales_rep_id": before},
+            after_state={
+                "assigned_sales_rep_id": str(payload.sales_rep_id) if payload.sales_rep_id else None
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(customer)
+    return CustomerLedgerRead.model_validate(customer)
 
 
 @router.get("/invoices", response_model=list[InvoiceRead])
@@ -287,6 +355,17 @@ async def update_operational_task_status(
             detail=f"Task is already {task.status}",
         )
 
+    is_fulfilment = task.task_type in (TaskType.DISPATCH.value, TaskType.DELIVERY.value)
+    if is_fulfilment and not payload.order_status:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Send order_status (packed, dispatched or delivered) for a dispatch task",
+        )
+    if not is_fulfilment and (payload.order_status or payload.status != "completed"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This task has no order to update; send status 'completed' with notes",
+        )
     if payload.order_status:
         order = (
             await db.execute(
@@ -308,20 +387,24 @@ async def update_operational_task_status(
         order.status = payload.order_status
 
     now = datetime.now(UTC)
-    task.status = TaskStatus.COMPLETED.value
+    # A dispatch task stays open until delivery; ``status`` is ignored for it (older app
+    # versions send "completed" with each step).
+    completes = not is_fulfilment or payload.order_status == OrderStatus.DELIVERED.value
+    if completes:
+        task.status = TaskStatus.COMPLETED.value
     task.acted_by = current_user.id
     task.acted_at = now
     if payload.proof_of_delivery_url:
         task.proof_of_delivery_url = payload.proof_of_delivery_url
     if payload.notes:
-        task.notes = payload.notes
+        task.notes = f"{task.notes}\n\n{payload.notes}" if task.notes else payload.notes
 
     db.add(
         AuditLog(
             tenant_id=current_user.tenant_id,
             actor_type="user",
             actor_id=str(current_user.id),
-            action="task.completed",
+            action="task.completed" if completes else "task.fulfilment_updated",
             entity_type="task",
             entity_id=str(task.id),
             after_state={

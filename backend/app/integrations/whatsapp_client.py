@@ -10,9 +10,17 @@ from app.core.config import get_settings
 class WhatsAppAPIError(RuntimeError):
     """Raised when a Meta WhatsApp Cloud API call fails."""
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    def __init__(
+        self, message: str, status_code: int | None = None, *, transient: bool | None = None
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        # Worth retrying later: network failure, rate limit or a Meta server error.
+        self.transient = (
+            transient
+            if transient is not None
+            else status_code is not None and (status_code == 429 or status_code >= 500)
+        )
 
 
 def verify_meta_signature(
@@ -61,13 +69,16 @@ class MetaWhatsAppClient:
         json_body: dict[str, Any] | None = None,
     ) -> httpx.Response:
         headers = {"Authorization": f"Bearer {access_token}"}
-        if self._external_client is not None:
-            resp = await self._external_client.request(
-                method, url, headers=headers, json=json_body, timeout=self.timeout_seconds
-            )
-        else:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                resp = await client.request(method, url, headers=headers, json=json_body)
+        try:
+            if self._external_client is not None:
+                resp = await self._external_client.request(
+                    method, url, headers=headers, json=json_body, timeout=self.timeout_seconds
+                )
+            else:
+                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                    resp = await client.request(method, url, headers=headers, json=json_body)
+        except httpx.HTTPError as exc:
+            raise WhatsAppAPIError(f"Meta Cloud API unreachable: {exc!r}", transient=True) from exc
 
         if resp.status_code >= 400:
             raise WhatsAppAPIError(
@@ -178,11 +189,14 @@ class MetaWhatsAppClient:
             raise WhatsAppAPIError(f"Media is {declared} bytes, over the {limit}-byte limit")
 
         headers = {"Authorization": f"Bearer {access_token}"}
-        if self._external_client is not None:
-            data = await self._stream_capped(self._external_client, media_url, headers, limit)
-        else:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                data = await self._stream_capped(client, media_url, headers, limit)
+        try:
+            if self._external_client is not None:
+                data = await self._stream_capped(self._external_client, media_url, headers, limit)
+            else:
+                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                    data = await self._stream_capped(client, media_url, headers, limit)
+        except httpx.HTTPError as exc:
+            raise WhatsAppAPIError(f"Media download failed: {exc!r}", transient=True) from exc
         return data, str(mime_type)
 
     async def _stream_capped(
@@ -201,3 +215,8 @@ class MetaWhatsAppClient:
                     raise WhatsAppAPIError(f"Media download exceeded the {limit}-byte limit")
                 chunks.append(chunk)
         return b"".join(chunks)
+
+
+def get_whatsapp_client() -> MetaWhatsAppClient:
+    """FastAPI dependency (overridden in tests)."""
+    return MetaWhatsAppClient()

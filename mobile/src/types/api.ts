@@ -43,11 +43,18 @@ export interface OrderItemSummary {
 
 export interface TaskItem {
   id: string;
-  order_id: string;
+  order_id: string | null; // null for escalation tasks
+  customer_id: string | null;
   task_type: "credit_approval" | "dispatch" | "delivery" | "escalation" | string;
   assigned_role: string;
+  assigned_user_id: string | null;
   status: "open" | "approved" | "rejected" | "completed" | string;
   notes: string | null;
+  created_at: string;
+  order_reference: string | null;
+  order_status: string | null;
+  customer_name: string | null;
+  customer_phone: string | null;
 }
 
 export interface CustomerLedger {

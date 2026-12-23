@@ -223,14 +223,15 @@ async def test_packing_before_tally_sync_keeps_order_in_writeback_queue_and_expo
     # Sales rep packs the order BEFORE the sync agent has written it to Tally.
     resp = await client.patch(
         f"/api/v1/tasks/{dispatch.id}/status", headers=rep_headers,
-        json={"status": "completed", "order_status": "packed"},
+        json={"order_status": "packed"},
     )
     assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == TaskStatus.OPEN.value  # open until delivered
 
-    # Completing the same task again is rejected.
+    # Fulfilment never moves backwards (or repeats a step).
     resp = await client.patch(
         f"/api/v1/tasks/{dispatch.id}/status", headers=rep_headers,
-        json={"status": "completed", "order_status": "dispatched"},
+        json={"order_status": "packed"},
     )
     assert resp.status_code == 409
 

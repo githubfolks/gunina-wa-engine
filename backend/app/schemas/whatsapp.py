@@ -31,3 +31,16 @@ class TenantWhatsAppConfigRead(BaseModel):
     has_access_token: bool
     has_app_secret: bool
     has_verify_token: bool
+    order_update_template: str | None = None
+    template_language: str = "en"
+
+
+class TenantWhatsAppTemplatesUpdate(BaseModel):
+    """Meta-approved template used for order updates outside the 24h reply window.
+
+    Its body must take two parameters: {{1}} order reference, {{2}} status text."""
+
+    order_update_template: str | None = Field(
+        default=None, min_length=1, max_length=512, pattern=r"^[a-z0-9_]+$"
+    )
+    template_language: str = Field(default="en", min_length=2, max_length=16)

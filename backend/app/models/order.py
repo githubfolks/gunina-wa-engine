@@ -9,6 +9,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Integer,
     Numeric,
     String,
     Text,
@@ -98,6 +99,8 @@ class WebhookEvent(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base)
     signature_valid: Mapped[bool] = mapped_column(Boolean, nullable=False)
     processing_status: Mapped[str] = mapped_column(String(32), nullable=False, default="received")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Processing runs started (incremented before each run), to cap retries of bad events.
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class Order(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
@@ -164,10 +167,17 @@ class OrderItem(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
 class Task(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     __tablename__ = "tasks"
 
-    order_id: Mapped[uuid.UUID] = mapped_column(
+    # Null for escalation tasks, which are about a customer rather than an order.
+    order_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("orders.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
+        index=True,
+    )
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customers.id", ondelete="CASCADE"),
+        nullable=True,
         index=True,
     )
     task_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)

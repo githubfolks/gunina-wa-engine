@@ -94,6 +94,25 @@ async def notify_credit_approval_needed(
     )
 
 
+async def _rep_audience(
+    db: AsyncSession, tenant_id: uuid.UUID, assigned_user_id: uuid.UUID | None
+) -> tuple[list[uuid.UUID], tuple[str, ...]]:
+    """The assigned rep if they are still active, otherwise every sales rep."""
+    if assigned_user_id is not None:
+        active = (
+            await db.execute(
+                select(User.id).where(
+                    User.id == assigned_user_id,
+                    User.tenant_id == tenant_id,
+                    User.is_active.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if active is not None:
+            return [assigned_user_id], ()
+    return [], (UserRole.SALES_REP.value,)
+
+
 async def notify_dispatch_task(
     db: AsyncSession,
     provider: PushProvider | None,
@@ -104,15 +123,42 @@ async def notify_dispatch_task(
     assigned_user_id: uuid.UUID | None,
 ) -> int:
     """The customer's sales rep if assigned, otherwise every sales rep."""
+    if provider is None:
+        return 0
+    user_ids, roles = await _rep_audience(db, tenant_id, assigned_user_id)
     return await notify_users(
         db,
         provider,
         tenant_id=tenant_id,
-        user_ids=[assigned_user_id] if assigned_user_id else [],
-        roles=() if assigned_user_id else (UserRole.SALES_REP.value,),
+        user_ids=user_ids,
+        roles=roles,
         title="New order to dispatch",
         body=f"Order {order_reference} is confirmed and ready for dispatch.",
         data={"type": "dispatch", "task_id": str(task_id)},
+    )
+
+
+async def notify_escalation(
+    db: AsyncSession,
+    provider: PushProvider | None,
+    *,
+    tenant_id: uuid.UUID,
+    customer_name: str,
+    task_id: uuid.UUID,
+    assigned_user_id: uuid.UUID | None,
+) -> int:
+    if provider is None:
+        return 0
+    user_ids, roles = await _rep_audience(db, tenant_id, assigned_user_id)
+    return await notify_users(
+        db,
+        provider,
+        tenant_id=tenant_id,
+        user_ids=user_ids,
+        roles=roles,
+        title="Customer needs help",
+        body=f"{customer_name} sent a WhatsApp message the bot couldn't handle.",
+        data={"type": "escalation", "task_id": str(task_id)},
     )
 
 

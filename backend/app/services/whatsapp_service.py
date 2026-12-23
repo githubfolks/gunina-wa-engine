@@ -5,7 +5,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -176,12 +176,23 @@ async def ingest_webhook_payload(
     )
 
 
+class MediaDownloadRetry(Exception):
+    """A media download failed for a reason worth retrying (network, 429, Meta 5xx)."""
+
+
+MEDIA_FAILURE_REPLY = (
+    "Sorry, we couldn't open the photo or voice note you sent (files must be under 25 MB). "
+    "Please send it again, or type your order as a message. Our team has also been notified."
+)
+
+
 async def fetch_and_store_event_media(
     db: AsyncSession,
     *,
     webhook_event_id: uuid.UUID,
     wa_client: MetaWhatsAppClient | None = None,
     storage: MediaStorage | None = None,
+    final_attempt: bool = True,
 ) -> WebhookEvent:
     """Download media for a queued webhook event before Meta's 5-minute URL TTL expires.
 
@@ -235,16 +246,51 @@ async def fetch_and_store_event_media(
         event.processing_status = "ready_for_ai"
         event.error_message = None
     except (WhatsAppAPIError, ValueError, OSError) as exc:
+        retry = isinstance(exc, WhatsAppAPIError) and exc.transient and not final_attempt
         logger.warning(
             "Failed to download WhatsApp media",
-            extra={"extra_data": {"event_id": str(event.id), "error": str(exc)}},
+            extra={
+                "extra_data": {"event_id": str(event.id), "error": str(exc), "retry": retry}
+            },
         )
-        event.processing_status = "media_failed"
         event.error_message = str(exc)
+        if retry:
+            event.processing_status = "queued"
+            await db.commit()
+            raise MediaDownloadRetry(str(exc)) from exc
+        event.processing_status = "media_failed"
 
     await db.commit()
     await db.refresh(event)
     return event
+
+
+async def begin_event_attempt(db: AsyncSession, webhook_event_id: uuid.UUID) -> tuple[int, str]:
+    """Count a processing run for an unfinished event, committed before the run starts so a
+    crash mid-run still counts. Returns (attempts, status); finished events are untouched."""
+    row = (
+        await db.execute(
+            update(WebhookEvent)
+            .where(
+                WebhookEvent.id == webhook_event_id,
+                WebhookEvent.processing_status.in_(UNFINISHED_EVENT_STATUSES),
+            )
+            .values(attempts=WebhookEvent.attempts + 1)
+            .returning(WebhookEvent.attempts, WebhookEvent.processing_status)
+        )
+    ).one_or_none()
+    if row is None:
+        status = (
+            await db.execute(
+                select(WebhookEvent.processing_status).where(WebhookEvent.id == webhook_event_id)
+            )
+        ).scalar_one_or_none()
+        await db.commit()
+        if status is None:
+            raise LookupError(f"WebhookEvent not found: {webhook_event_id}")
+        return 0, status
+    await db.commit()
+    return int(row[0]), str(row[1])
 
 
 async def requeue_stuck_webhook_events(

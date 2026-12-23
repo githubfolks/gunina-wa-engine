@@ -14,7 +14,8 @@ class TaskRead(BaseModel):
 
     id: uuid.UUID
     tenant_id: uuid.UUID
-    order_id: uuid.UUID
+    order_id: uuid.UUID | None  # None for escalation tasks
+    customer_id: uuid.UUID | None
     task_type: str
     assigned_role: str
     assigned_user_id: uuid.UUID | None
@@ -22,6 +23,12 @@ class TaskRead(BaseModel):
     notes: str | None
     acted_by: uuid.UUID | None
     acted_at: datetime | None
+    created_at: datetime
+    # Context for the task list (filled by /tasks; None elsewhere).
+    order_reference: str | None = None
+    order_status: str | None = None
+    customer_name: str | None = None
+    customer_phone: str | None = None
 
 
 class OrderRead(BaseModel):

@@ -6,10 +6,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Page, get_current_approver, get_current_user, get_page
 from app.core.database import get_db
+from app.integrations.whatsapp_client import MetaWhatsAppClient, get_whatsapp_client
 from app.models.audit import AuditLog
+from app.models.catalog import Customer
 from app.models.order import ErpSyncStatus, Order, Task
 from app.models.tenant import User
 from app.schemas.order import OrderRead, TaskActionRequest, TaskDecisionResponse, TaskRead
+from app.services.customer_updates import send_order_update
 from app.services.dealer_scope import dealer_customer_ids, is_dealer
 from app.services.notification_service import notify_dispatch_task
 from app.services.order_engine import approve_credit_task, reject_credit_task
@@ -31,14 +34,30 @@ async def list_tasks(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Insufficient permissions for this operation",
         )
-    stmt = select(Task).where(Task.tenant_id == current_user.tenant_id)
+    stmt = (
+        select(Task, Order, Customer)
+        .outerjoin(Order, Order.id == Task.order_id)
+        .outerjoin(Customer, Customer.id == Task.customer_id)
+        .where(Task.tenant_id == current_user.tenant_id)
+    )
     if task_type:
         stmt = stmt.where(Task.task_type == task_type)
     if task_status:
         stmt = stmt.where(Task.status == task_status)
     stmt = page.apply(stmt.order_by(Task.created_at.desc()), Task.id)
-    tasks = (await db.execute(stmt)).scalars().all()
-    return [TaskRead.model_validate(t) for t in tasks]
+    rows = (await db.execute(stmt)).all()
+    return [task_read(task, order, customer) for task, order, customer in rows]
+
+
+def task_read(task: Task, order: Order | None, customer: Customer | None) -> TaskRead:
+    read = TaskRead.model_validate(task)
+    if order is not None:
+        read.order_reference = order.order_reference
+        read.order_status = order.status
+    if customer is not None:
+        read.customer_name = customer.name
+        read.customer_phone = customer.whatsapp_phone
+    return read
 
 
 @router.post("/tasks/{task_id}/approve", response_model=TaskDecisionResponse)
@@ -48,6 +67,7 @@ async def approve_task(
     current_approver: User = Depends(get_current_approver),
     db: AsyncSession = Depends(get_db),
     push_provider: PushProvider | None = Depends(get_push_provider),
+    wa_client: MetaWhatsAppClient = Depends(get_whatsapp_client),
 ) -> TaskDecisionResponse:
     task, order, dispatch_task = await approve_credit_task(
         db,
@@ -67,6 +87,16 @@ async def approve_task(
         task_id=dispatch_task.id,
         assigned_user_id=dispatch_task.assigned_user_id,
     )
+    await send_order_update(
+        db,
+        wa_client,
+        order=order,
+        text=(
+            f"Good news: your order {order.order_reference} (Rs.{order.total_amount} "
+            "+ GST as applicable) has been approved and will be dispatched soon."
+        ),
+        template_status="approved and will be dispatched soon",
+    )
     return response
 
 
@@ -76,6 +106,7 @@ async def reject_task(
     payload: TaskActionRequest | None = None,
     current_approver: User = Depends(get_current_approver),
     db: AsyncSession = Depends(get_db),
+    wa_client: MetaWhatsAppClient = Depends(get_whatsapp_client),
 ) -> TaskDecisionResponse:
     task, order = await reject_credit_task(
         db,
@@ -83,10 +114,21 @@ async def reject_task(
         task_id=task_id,
         notes=payload.notes if payload else None,
     )
-    return TaskDecisionResponse(
+    response = TaskDecisionResponse(
         task=TaskRead.model_validate(task),
         order=OrderRead.model_validate(order),
     )
+    await send_order_update(
+        db,
+        wa_client,
+        order=order,
+        text=(
+            f"Sorry, your order {order.order_reference} could not be approved on credit. "
+            "Our team will contact you to discuss it."
+        ),
+        template_status="could not be approved; our team will contact you",
+    )
+    return response
 
 
 @router.get("/orders", response_model=list[OrderRead])

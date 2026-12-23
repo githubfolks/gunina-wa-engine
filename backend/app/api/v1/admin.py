@@ -13,17 +13,28 @@ from app.core.security import encrypt_secret
 from app.models.audit import AuditLog
 from app.models.order import ErpSyncStatus, Order, OrderStatus, WebhookEvent
 from app.models.tenant import SyncAgent, Tenant, User
-from app.schemas.auth import UserCreateRequest, UserRead
+from app.schemas.auth import (
+    PasswordResetRequest,
+    UserCreateRequest,
+    UserRead,
+    UserUpdateRequest,
+)
 from app.schemas.tenant import (
     SyncAgentCreateRequest,
     SyncAgentProvisionedResponse,
     SyncAgentRead,
 )
-from app.schemas.whatsapp import TenantWhatsAppConfigRead, TenantWhatsAppConfigUpdate
+from app.schemas.whatsapp import (
+    TenantWhatsAppConfigRead,
+    TenantWhatsAppConfigUpdate,
+    TenantWhatsAppTemplatesUpdate,
+)
 from app.services.auth_service import (
     create_tenant_user,
     provision_sync_agent,
+    reset_user_password,
     revoke_sync_agent,
+    update_tenant_user,
 )
 
 router = APIRouter(tags=["admin"])
@@ -69,6 +80,29 @@ async def get_tenant_user(
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     return UserRead.model_validate(user)
+
+
+@router.patch("/admin/users/{user_id}", response_model=UserRead)
+async def update_user(
+    user_id: uuid.UUID,
+    payload: UserUpdateRequest,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> UserRead:
+    """Edit name, phone or role, or deactivate (``is_active: false``) when someone leaves:
+    their sessions end immediately and their customers and open tasks return to the team."""
+    user = await update_tenant_user(db, actor=current_admin, user_id=user_id, payload=payload)
+    return UserRead.model_validate(user)
+
+
+@router.post("/admin/users/{user_id}/reset-password", status_code=status.HTTP_204_NO_CONTENT)
+async def reset_password(
+    user_id: uuid.UUID,
+    payload: PasswordResetRequest,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    await reset_user_password(db, actor=current_admin, user_id=user_id, payload=payload)
 
 
 @router.post(
@@ -118,13 +152,7 @@ async def get_whatsapp_config(
     tenant = (
         await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
     ).scalar_one()
-    return TenantWhatsAppConfigRead(
-        tenant_slug=tenant.slug,
-        wa_phone_number_id=tenant.wa_phone_number_id,
-        has_access_token=bool(tenant.wa_access_token_enc),
-        has_app_secret=bool(tenant.wa_app_secret_enc),
-        has_verify_token=bool(tenant.wa_verify_token_enc),
-    )
+    return _whatsapp_config_read(tenant)
 
 
 @router.put("/admin/whatsapp-config", response_model=TenantWhatsAppConfigRead)
@@ -153,13 +181,47 @@ async def update_whatsapp_config(
     )
     await db.commit()
     await db.refresh(tenant)
+    return _whatsapp_config_read(tenant)
+
+
+def _whatsapp_config_read(tenant: Tenant) -> TenantWhatsAppConfigRead:
     return TenantWhatsAppConfigRead(
         tenant_slug=tenant.slug,
         wa_phone_number_id=tenant.wa_phone_number_id,
         has_access_token=bool(tenant.wa_access_token_enc),
         has_app_secret=bool(tenant.wa_app_secret_enc),
         has_verify_token=bool(tenant.wa_verify_token_enc),
+        order_update_template=tenant.wa_order_update_template,
+        template_language=tenant.wa_template_language,
     )
+
+
+@router.put("/admin/whatsapp-templates", response_model=TenantWhatsAppConfigRead)
+async def update_whatsapp_templates(
+    payload: TenantWhatsAppTemplatesUpdate,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> TenantWhatsAppConfigRead:
+    """Set the Meta-approved template for order updates outside the 24h window (or null)."""
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    tenant.wa_order_update_template = payload.order_update_template
+    tenant.wa_template_language = payload.template_language
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_type="user",
+            actor_id=str(current_admin.id),
+            action="tenant.whatsapp_templates_updated",
+            entity_type="tenant",
+            entity_id=str(tenant.id),
+            after_state=payload.model_dump(),
+        )
+    )
+    await db.commit()
+    await db.refresh(tenant)
+    return _whatsapp_config_read(tenant)
 
 
 class TenantHealthSummary(BaseModel):

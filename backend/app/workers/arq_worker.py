@@ -10,12 +10,18 @@ from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.core.logging import configure_logging
 from app.integrations.ai_providers import (
+    AIProviderError,
     GeminiEmbeddingAdapter,
     GeminiExtractionAdapter,
     SarvamSTTAdapter,
 )
 from app.integrations.whatsapp_client import MetaWhatsAppClient
-from app.services.ai_orchestrator import is_retryable_ai_error, process_ready_webhook_event
+from app.services.ai_orchestrator import (
+    AI_FAILURE_REPLY,
+    fail_event,
+    is_retryable_ai_error,
+    process_ready_webhook_event,
+)
 from app.services.auth_service import purge_expired_refresh_tokens
 from app.services.embedding_service import (
     embed_pending_content,
@@ -25,6 +31,9 @@ from app.services.embedding_service import (
 from app.services.notification_service import alert_stale_sync_agents
 from app.services.push_service import get_push_provider
 from app.services.whatsapp_service import (
+    MEDIA_FAILURE_REPLY,
+    MediaDownloadRetry,
+    begin_event_attempt,
     fetch_and_store_event_media,
     requeue_stuck_webhook_events,
 )
@@ -32,9 +41,14 @@ from app.services.whatsapp_service import (
 logger = logging.getLogger(__name__)
 
 # Attempts for transient AI provider failures (timeouts, 429, 5xx) before giving up and
-# sending the customer the fallback reply. Backoff: 30s, 60s.
+# sending the customer the fallback reply. Counted per message across worker runs.
 AI_MAX_ATTEMPTS = 3
-AI_RETRY_BASE_SECONDS = 30
+RETRY_BASE_SECONDS = 30
+RETRY_MAX_SECONDS = 600
+
+
+def retry_delay(attempts: int) -> int:
+    return min(RETRY_BASE_SECONDS * attempts, RETRY_MAX_SECONDS)
 
 
 async def startup(ctx: dict[str, Any]) -> None:
@@ -52,15 +66,47 @@ async def ping_job(ctx: dict[str, Any]) -> str:
 
 
 async def process_inbound_whatsapp_event(ctx: dict[str, Any], webhook_event_id: str) -> str:
-    """Layer 1 -> Layer 2 pipeline: fetch media, then run AI brain & order engine."""
+    """Layer 1 -> Layer 2 pipeline: fetch media, then run AI brain & order engine.
+
+    Every run is counted on the event. Transient failures are retried with backoff; once
+    ``max_event_attempts`` runs are used up (whatever the cause, even crashes), the message
+    is marked failed, the customer gets a reply and staff get an escalation task.
+    """
     event_uuid = uuid.UUID(webhook_event_id)
+    max_attempts = get_settings().max_event_attempts
+    wa_client = MetaWhatsAppClient()
+    push_provider = get_push_provider()
     async with AsyncSessionLocal() as db:
-        # Already-processed events return "processed" here, so re-runs never re-process.
-        event = await fetch_and_store_event_media(db, webhook_event_id=event_uuid)
+        attempts, status = await begin_event_attempt(db, event_uuid)
+        if attempts == 0:
+            return status  # already finished (processed or failed): never re-process
+        if attempts > max_attempts:
+            await fail_event(
+                db, webhook_event_id=event_uuid, status="failed",
+                error=f"Gave up after {max_attempts} processing attempts",
+                reply_text=AI_FAILURE_REPLY, wa_client=wa_client, push_provider=push_provider,
+            )
+            return "failed"
+        final = attempts >= max_attempts
+
+        try:
+            event = await fetch_and_store_event_media(
+                db, webhook_event_id=event_uuid, wa_client=wa_client, final_attempt=final
+            )
+        except MediaDownloadRetry as exc:
+            raise Retry(defer=retry_delay(attempts)) from exc
+        if event.processing_status == "media_failed":
+            await fail_event(
+                db, webhook_event_id=event_uuid, status="media_failed",
+                error=event.error_message or "Media download failed",
+                reply_text=MEDIA_FAILURE_REPLY, wa_client=wa_client,
+                push_provider=push_provider,
+            )
+            return "media_failed"
         if event.processing_status != "ready_for_ai":
             return event.processing_status
 
-        attempt = int(ctx.get("job_try") or 1)
+        ai_final = final or attempts >= AI_MAX_ATTEMPTS
         try:
             outcome = await process_ready_webhook_event(
                 db,
@@ -68,14 +114,27 @@ async def process_inbound_whatsapp_event(ctx: dict[str, Any], webhook_event_id: 
                 stt_provider=SarvamSTTAdapter(),
                 extraction_provider=GeminiExtractionAdapter(),
                 embedding_provider=GeminiEmbeddingAdapter(),
-                wa_client=MetaWhatsAppClient(),
-                final_attempt=attempt >= AI_MAX_ATTEMPTS,
-                push_provider=get_push_provider(),
+                wa_client=wa_client,
+                final_attempt=ai_final,
+                push_provider=push_provider,
             )
-        except Exception as exc:
-            if is_retryable_ai_error(exc) and attempt < AI_MAX_ATTEMPTS:
-                raise Retry(defer=AI_RETRY_BASE_SECONDS * attempt) from exc
+        except (AIProviderError, FileNotFoundError, ValueError) as exc:
+            # Already recorded on the event (and the customer told, if final).
+            if is_retryable_ai_error(exc) and not ai_final:
+                raise Retry(defer=retry_delay(attempts)) from exc
             raise
+        except Exception as exc:
+            # Unexpected (bug, database hiccup): retry with backoff, then give up visibly.
+            logger.exception("Unexpected error processing webhook event %s", event_uuid)
+            if final:
+                await fail_event(
+                    db, webhook_event_id=event_uuid, status="failed", error=repr(exc),
+                    reply_text=AI_FAILURE_REPLY, wa_client=wa_client,
+                    push_provider=push_provider,
+                )
+                return "failed"
+            await db.rollback()
+            raise Retry(defer=retry_delay(attempts)) from exc
         return outcome.conversation_state
 
 
@@ -146,7 +205,8 @@ async def purge_expired_refresh_tokens_job(ctx: dict[str, Any]) -> int:
 class WorkerSettings:
     functions = [
         ping_job,
-        func(process_inbound_whatsapp_event, max_tries=AI_MAX_ATTEMPTS),
+        # Our own attempt counter decides when to give up; this only bounds ARQ retries.
+        func(process_inbound_whatsapp_event, max_tries=get_settings().max_event_attempts + 1),
         embed_tenant_content_job,
     ]
     cron_jobs = [

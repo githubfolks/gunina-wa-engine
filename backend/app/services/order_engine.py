@@ -244,6 +244,7 @@ async def finalize_confirmed_order(
         task = Task(
             tenant_id=tenant.id,
             order_id=order.id,
+            customer_id=customer.id,
             task_type=TaskType.CREDIT_APPROVAL.value,
             assigned_role=UserRole.MANAGER.value,
             status=TaskStatus.OPEN.value,
@@ -256,6 +257,7 @@ async def finalize_confirmed_order(
         task = Task(
             tenant_id=tenant.id,
             order_id=order.id,
+            customer_id=customer.id,
             task_type=TaskType.DISPATCH.value,
             assigned_role=UserRole.SALES_REP.value,
             assigned_user_id=customer.assigned_sales_rep_id,
@@ -347,6 +349,7 @@ async def approve_credit_task(
     dispatch_task = Task(
         tenant_id=actor.tenant_id,
         order_id=order.id,
+        customer_id=customer.id,
         task_type=TaskType.DISPATCH.value,
         assigned_role=UserRole.SALES_REP.value,
         assigned_user_id=customer.assigned_sales_rep_id,

@@ -18,8 +18,16 @@ from app.core.security import (
     verify_password,
 )
 from app.models.audit import AuditLog
-from app.models.tenant import RefreshToken, SyncAgent, Tenant, User
-from app.schemas.auth import LoginRequest, TokenResponse, UserCreateRequest
+from app.models.catalog import Customer
+from app.models.order import Task, TaskStatus
+from app.models.tenant import RefreshToken, SyncAgent, Tenant, User, UserRole
+from app.schemas.auth import (
+    LoginRequest,
+    PasswordResetRequest,
+    TokenResponse,
+    UserCreateRequest,
+    UserUpdateRequest,
+)
 from app.schemas.tenant import SyncAgentCreateRequest
 
 REFRESH_REUSE_GRACE = timedelta(seconds=30)
@@ -291,3 +299,112 @@ async def revoke_sync_agent(
     await db.commit()
     await db.refresh(agent)
     return agent
+
+
+async def _get_tenant_user(db: AsyncSession, actor: User, user_id: uuid.UUID) -> User:
+    user = (
+        await db.execute(
+            select(User)
+            .where(User.id == user_id, User.tenant_id == actor.tenant_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return user
+
+
+async def _release_assignments(db: AsyncSession, user: User) -> None:
+    """Hand a user's customers and open tasks back to the team (any sales rep)."""
+    await db.execute(
+        update(Customer)
+        .where(Customer.tenant_id == user.tenant_id, Customer.assigned_sales_rep_id == user.id)
+        .values(assigned_sales_rep_id=None)
+    )
+    await db.execute(
+        update(Task)
+        .where(
+            Task.tenant_id == user.tenant_id,
+            Task.assigned_user_id == user.id,
+            Task.status == TaskStatus.OPEN.value,
+        )
+        .values(assigned_user_id=None)
+    )
+
+
+async def update_tenant_user(
+    db: AsyncSession, *, actor: User, user_id: uuid.UUID, payload: UserUpdateRequest
+) -> User:
+    """Edit a user; deactivating ends their sessions at once and hands their work back."""
+    user = await _get_tenant_user(db, actor, user_id)
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+    if user.id == actor.id and (
+        changes.get("is_active") is False
+        or ("role" in changes and changes["role"] != UserRole(user.role))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You cannot deactivate yourself or change your own role",
+        )
+
+    before = {"role": user.role, "is_active": user.is_active}
+    now = datetime.now(UTC)
+    if "full_name" in changes:
+        user.full_name = changes["full_name"].strip()
+    if "phone" in changes:
+        user.phone = changes["phone"].strip()
+    role_changed = "role" in changes and changes["role"].value != user.role
+    if role_changed:
+        user.role = changes["role"].value
+    deactivated = changes.get("is_active") is False and user.is_active
+    if "is_active" in changes:
+        user.is_active = changes["is_active"]
+
+    if deactivated:
+        user.fcm_tokens = []  # stop pushes to their phone
+        await _revoke_all_user_tokens(db, user.id, now)
+    if deactivated or (role_changed and before["role"] == UserRole.SALES_REP.value):
+        await _release_assignments(db, user)
+
+    db.add(
+        AuditLog(
+            tenant_id=actor.tenant_id,
+            actor_type="user",
+            actor_id=str(actor.id),
+            action="user.updated",
+            entity_type="user",
+            entity_id=str(user.id),
+            before_state=before,
+            after_state={"role": user.role, "is_active": user.is_active},
+        )
+    )
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another user in this tenant already has this phone number",
+        ) from exc
+    await db.refresh(user)
+    return user
+
+
+async def reset_user_password(
+    db: AsyncSession, *, actor: User, user_id: uuid.UUID, payload: PasswordResetRequest
+) -> None:
+    """Set a new password (e.g. a temporary one) and sign the user out everywhere."""
+    user = await _get_tenant_user(db, actor, user_id)
+    user.password_hash = hash_password(payload.new_password)
+    await _revoke_all_user_tokens(db, user.id, datetime.now(UTC))
+    db.add(
+        AuditLog(
+            tenant_id=actor.tenant_id,
+            actor_type="user",
+            actor_id=str(actor.id),
+            action="user.password_reset",
+            entity_type="user",
+            entity_id=str(user.id),
+        )
+    )
+    await db.commit()
