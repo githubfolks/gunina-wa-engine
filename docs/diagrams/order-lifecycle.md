@@ -29,15 +29,18 @@ sequenceDiagram
         W->>M: ask customer to clarify
     else all items matched
         W->>DB: save draft on conversation (prices, created_at)
-        W->>M: order summary + "reply CONFIRM to proceed"
+        W->>M: order summary + "reply CONFIRM to place,<br/>or CANCEL to discard"
     end
     M->>C: summary
 
     %% ---------- Confirm ----------
-    C->>M: "CONFIRM"
+    C->>M: "CONFIRM" (or "CANCEL")
     M->>API: webhook
     API->>W: enqueue
-    alt draft older than 24h
+    alt customer cancels
+        W->>DB: clear draft (no order created)
+        W->>M: draft cancelled, send a new list anytime
+    else draft older than 24h
         W->>M: draft expired, please re-order
     else prices changed since summary
         W->>M: new summary, confirm again
