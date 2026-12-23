@@ -1,0 +1,87 @@
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class InboundCatalogItemPayload(BaseModel):
+    sku: str = Field(..., min_length=1, max_length=128)
+    tally_item_guid: str | None = Field(default=None, max_length=128)
+    tally_item_name: str = Field(..., min_length=1, max_length=255)
+    aliases: list[str] = Field(default_factory=list)
+    unit: str = Field(default="PCS", max_length=32)
+    base_price: Decimal = Field(..., ge=Decimal("0.00"))
+    gst_rate: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
+    stock_qty: Decimal = Field(default=Decimal("0.000"))
+    is_active: bool = True
+
+
+class InboundCatalogBatchRequest(BaseModel):
+    items: list[InboundCatalogItemPayload] = Field(..., min_length=1, max_length=1000)
+
+
+class InboundCustomerPayload(BaseModel):
+    whatsapp_phone: str = Field(..., min_length=8, max_length=32)
+    name: str = Field(..., min_length=1, max_length=255)
+    tally_ledger_guid: str | None = Field(default=None, max_length=128)
+    tally_ledger_name: str | None = Field(default=None, max_length=255)
+    credit_limit: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
+    ledger_balance: Decimal = Field(default=Decimal("0.00"))
+
+
+class InboundCustomerBatchRequest(BaseModel):
+    customers: list[InboundCustomerPayload] = Field(..., min_length=1, max_length=1000)
+
+
+class InboundInvoicePayload(BaseModel):
+    customer_whatsapp_phone: str = Field(..., min_length=8, max_length=32)
+    order_reference: str | None = Field(default=None, max_length=64)
+    tally_voucher_no: str = Field(..., min_length=1, max_length=128)
+    invoice_date: date
+    amount: Decimal = Field(..., ge=Decimal("0.00"))
+    pdf_base64: str = Field(..., min_length=10)
+
+
+class InboundInvoiceBatchRequest(BaseModel):
+    invoices: list[InboundInvoicePayload] = Field(..., min_length=1, max_length=100)
+
+
+class InboundSyncSummary(BaseModel):
+    processed: int
+    failed: int
+    errors: list[str] = Field(default_factory=list)
+
+
+class OutboundOrderItemPayload(BaseModel):
+    sku: str
+    tally_item_name: str
+    quantity: Decimal
+    unit: str
+    unit_price: Decimal
+    line_total: Decimal
+
+
+class OutboundOrderPayload(BaseModel):
+    order_id: uuid.UUID
+    order_reference: str
+    order_date: datetime
+    customer_name: str
+    tally_ledger_name: str
+    tally_ledger_guid: str | None
+    total_amount: Decimal
+    items: list[OutboundOrderItemPayload]
+
+
+class OutboundOrderAckRequest(BaseModel):
+    status: Literal["synced", "failed"]
+    tally_voucher_id: str | None = Field(default=None, max_length=128)
+    error_message: str | None = Field(default=None, max_length=1000)
+
+
+class OutboundOrderAckResponse(BaseModel):
+    order_reference: str
+    order_status: str
+    erp_sync_status: str
+    tally_voucher_id: str | None

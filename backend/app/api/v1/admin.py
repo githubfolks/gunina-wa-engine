@@ -1,15 +1,14 @@
 import uuid
-from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_admin, get_current_approver, get_current_sync_agent
+from app.api.deps import get_current_admin, get_current_approver
 from app.core.database import get_db
 from app.core.security import encrypt_secret
 from app.models.audit import AuditLog
-from app.models.tenant import SyncAgent, Tenant, User
+from app.models.tenant import Tenant, User
 from app.schemas.auth import UserCreateRequest, UserRead
 from app.schemas.tenant import (
     SyncAgentCreateRequest,
@@ -103,17 +102,6 @@ async def approver_capabilities(
         "role": current_approver.role,
         "can_approve_credit_limit": "true",
     }
-
-
-@router.post("/sync/heartbeat", response_model=SyncAgentRead)
-async def sync_heartbeat(
-    agent: SyncAgent = Depends(get_current_sync_agent),
-    db: AsyncSession = Depends(get_db),
-) -> SyncAgentRead:
-    agent.last_heartbeat_at = datetime.now(UTC)
-    await db.commit()
-    await db.refresh(agent)
-    return SyncAgentRead.model_validate(agent)
 
 
 @router.get("/admin/whatsapp-config", response_model=TenantWhatsAppConfigRead)

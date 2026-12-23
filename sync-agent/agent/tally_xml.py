@@ -1,0 +1,281 @@
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+from xml.sax.saxutils import escape
+
+import httpx
+
+
+class TallyXMLError(RuntimeError):
+    """Raised when TallyPrime is unreachable or rejects an XML import."""
+
+
+@dataclass
+class TallyImportResult:
+    created: int
+    altered: int
+    last_voucher_id: str | None
+    line_error: str | None
+
+
+def _parse_decimal(raw: str | None, default: str = "0") -> Decimal:
+    if not raw:
+        return Decimal(default)
+    match = re.search(r"-?\d+(?:\.\d+)?", raw.replace(",", ""))
+    if not match:
+        return Decimal(default)
+    try:
+        return Decimal(match.group(0))
+    except InvalidOperation:
+        return Decimal(default)
+
+
+def build_export_stock_items_xml(company_name: str) -> str:
+    company = escape(company_name)
+    return (
+        "<ENVELOPE>"
+        "<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>"
+        "<TYPE>Collection</TYPE><ID>List of Stock Items</ID></HEADER>"
+        "<BODY><DESC><STATICVARIABLES>"
+        f"<SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>"
+        "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+        "</STATICVARIABLES>"
+        "<TDL><TDLMESSAGE>"
+        '<COLLECTION NAME="List of Stock Items">'
+        "<TYPE>Stock Item</TYPE>"
+        "<FETCH>GUID,NAME,BASEUNITS,CLOSINGBALANCE,STANDARDPRICE,PARTNO</FETCH>"
+        "</COLLECTION></TDLMESSAGE></TDL>"
+        "</DESC></BODY></ENVELOPE>"
+    )
+
+
+def build_export_debtors_xml(company_name: str) -> str:
+    company = escape(company_name)
+    return (
+        "<ENVELOPE>"
+        "<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>"
+        "<TYPE>Collection</TYPE><ID>Sundry Debtors Ledgers</ID></HEADER>"
+        "<BODY><DESC><STATICVARIABLES>"
+        f"<SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>"
+        "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+        "</STATICVARIABLES>"
+        "<TDL><TDLMESSAGE>"
+        '<COLLECTION NAME="Sundry Debtors Ledgers">'
+        "<TYPE>Ledger</TYPE><CHILDOF>Sundry Debtors</CHILDOF>"
+        "<FETCH>GUID,NAME,LEDGERMOBILE,LEDGERPHONE,CREDITLIMIT,CLOSINGBALANCE</FETCH>"
+        "</COLLECTION></TDLMESSAGE></TDL>"
+        "</DESC></BODY></ENVELOPE>"
+    )
+
+
+def parse_stock_items_xml(xml_text: str) -> list[dict[str, Any]]:
+    root = ET.fromstring(xml_text)
+    items: list[dict[str, Any]] = []
+    for elem in root.findall(".//STOCKITEM"):
+        name = (elem.attrib.get("NAME") or elem.findtext("NAME") or "").strip()
+        if not name:
+            continue
+        sku = (elem.findtext("PARTNO") or name).strip()
+        guid = (elem.findtext("GUID") or "").strip() or None
+        unit = (elem.findtext("BASEUNITS") or "PCS").strip()
+        stock_qty = _parse_decimal(elem.findtext("CLOSINGBALANCE"))
+        base_price = _parse_decimal(elem.findtext("STANDARDPRICE"))
+        items.append(
+            {
+                "sku": sku,
+                "tally_item_guid": guid,
+                "tally_item_name": name,
+                "unit": unit,
+                "base_price": str(base_price),
+                "stock_qty": str(stock_qty),
+                "is_active": True,
+            }
+        )
+    return items
+
+
+def parse_debtors_xml(xml_text: str) -> list[dict[str, Any]]:
+    root = ET.fromstring(xml_text)
+    customers: list[dict[str, Any]] = []
+    for elem in root.findall(".//LEDGER"):
+        name = (elem.attrib.get("NAME") or elem.findtext("NAME") or "").strip()
+        phone = (
+            elem.findtext("LEDGERMOBILE") or elem.findtext("LEDGERPHONE") or ""
+        ).strip()
+        digits = re.sub(r"\D", "", phone)
+        if not name or len(digits) < 8:
+            continue
+        guid = (elem.findtext("GUID") or "").strip() or None
+        credit_limit = abs(_parse_decimal(elem.findtext("CREDITLIMIT")))
+        # In Tally, Sundry Debtors debit balance is negative; convert to positive receivable
+        raw_balance = _parse_decimal(elem.findtext("CLOSINGBALANCE"))
+        ledger_balance = abs(raw_balance) if raw_balance < 0 else Decimal("0.00")
+        customers.append(
+            {
+                "whatsapp_phone": digits,
+                "name": name,
+                "tally_ledger_guid": guid,
+                "tally_ledger_name": name,
+                "credit_limit": str(credit_limit),
+                "ledger_balance": str(ledger_balance),
+            }
+        )
+    return customers
+
+
+def build_sales_order_xml(
+    *,
+    company_name: str,
+    order: dict[str, Any],
+    default_godown: str = "Main Location",
+) -> str:
+    """Build TallyPrime Sales Order import XML (v1: Sales Order only, Tally handles GST/Invoice)."""
+    order_ref = escape(str(order["order_reference"]))
+    party_name = escape(str(order["tally_ledger_name"]))
+    company = escape(company_name)
+    godown = escape(default_godown)
+    total_amount = Decimal(str(order["total_amount"]))
+
+    order_date_raw = str(order["order_date"])
+    try:
+        dt = datetime.fromisoformat(order_date_raw.replace("Z", "+00:00"))
+        tally_date = dt.strftime("%Y%m%d")
+    except ValueError:
+        tally_date = datetime.now().strftime("%Y%m%d")
+
+    inventory_blocks: list[str] = []
+    for item in order["items"]:
+        item_name = escape(str(item["tally_item_name"]))
+        unit = escape(str(item["unit"]))
+        qty = Decimal(str(item["quantity"]))
+        rate = Decimal(str(item["unit_price"]))
+        line_total = Decimal(str(item["line_total"]))
+        qty_str = f"{qty} {unit}"
+        inventory_blocks.append(
+            "<ALLINVENTORYENTRIES.LIST>"
+            f"<STOCKITEMNAME>{item_name}</STOCKITEMNAME>"
+            "<ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>"
+            f"<RATE>{rate}/{unit}</RATE>"
+            f"<AMOUNT>{line_total}</AMOUNT>"
+            f"<ACTUALQTY>{qty_str}</ACTUALQTY>"
+            f"<BILLEDQTY>{qty_str}</BILLEDQTY>"
+            "<BATCHALLOCATIONS.LIST>"
+            f"<GODOWNNAME>{godown}</GODOWNNAME>"
+            "<BATCHNAME>Primary Batch</BATCHNAME>"
+            f"<ORDERNO>{order_ref}</ORDERNO>"
+            f"<AMOUNT>{line_total}</AMOUNT>"
+            f"<ACTUALQTY>{qty_str}</ACTUALQTY>"
+            f"<BILLEDQTY>{qty_str}</BILLEDQTY>"
+            "</BATCHALLOCATIONS.LIST>"
+            "</ALLINVENTORYENTRIES.LIST>"
+        )
+
+    return (
+        "<ENVELOPE>"
+        "<HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        "<BODY><IMPORTDATA>"
+        "<REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME>"
+        f"<STATICVARIABLES><SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY></STATICVARIABLES>"
+        "</REQUESTDESC>"
+        "<REQUESTDATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\">"
+        '<VOUCHER VCHTYPE="Sales Order" ACTION="Create" OBJVIEW="Invoice Voucher View">'
+        f"<DATE>{tally_date}</DATE>"
+        "<VOUCHERTYPENAME>Sales Order</VOUCHERTYPENAME>"
+        f"<VOUCHERNUMBER>{order_ref}</VOUCHERNUMBER>"
+        f"<REFERENCE>{order_ref}</REFERENCE>"
+        f"<PARTYLEDGERNAME>{party_name}</PARTYLEDGERNAME>"
+        f"<PARTYNAME>{party_name}</PARTYNAME>"
+        "<PERSISTEDVIEW>Invoice Voucher View</PERSISTEDVIEW>"
+        "<ISINVOICE>Yes</ISINVOICE>"
+        "<LEDGERENTRIES.LIST>"
+        f"<LEDGERNAME>{party_name}</LEDGERNAME>"
+        "<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>"
+        "<ISPARTYLEDGER>Yes</ISPARTYLEDGER>"
+        f"<AMOUNT>-{total_amount}</AMOUNT>"
+        "</LEDGERENTRIES.LIST>"
+        + "".join(inventory_blocks)
+        + "</VOUCHER></TALLYMESSAGE></REQUESTDATA>"
+        "</IMPORTDATA></BODY></ENVELOPE>"
+    )
+
+
+def parse_tally_import_response(xml_text: str) -> TallyImportResult:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise TallyXMLError(f"Malformed Tally XML response: {exc}") from exc
+
+    created = int(root.findtext(".//CREATED") or "0")
+    altered = int(root.findtext(".//ALTERED") or "0")
+    last_vch_id = (root.findtext(".//LASTVCHID") or "").strip() or None
+    line_error = (root.findtext(".//LINEERROR") or "").strip() or None
+    return TallyImportResult(
+        created=created,
+        altered=altered,
+        last_voucher_id=last_vch_id,
+        line_error=line_error,
+    )
+
+
+class TallyXMLClient:
+    def __init__(
+        self,
+        *,
+        tally_url: str,
+        company_name: str,
+        default_godown: str = "Main Location",
+        timeout_seconds: float = 20.0,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.tally_url = tally_url
+        self.company_name = company_name
+        self.default_godown = default_godown
+        self.timeout_seconds = timeout_seconds
+        self._external_client = http_client
+
+    async def _post_xml(self, xml_body: str) -> str:
+        headers = {"Content-Type": "application/xml"}
+        try:
+            if self._external_client is not None:
+                resp = await self._external_client.post(
+                    self.tally_url,
+                    content=xml_body.encode("utf-8"),
+                    headers=headers,
+                    timeout=self.timeout_seconds,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                    resp = await client.post(
+                        self.tally_url,
+                        content=xml_body.encode("utf-8"),
+                        headers=headers,
+                    )
+        except httpx.HTTPError as exc:
+            raise TallyXMLError(f"TallyPrime unreachable: {exc}") from exc
+
+        if resp.status_code >= 400:
+            raise TallyXMLError(f"TallyPrime HTTP error ({resp.status_code})")
+        return resp.text
+
+    async def export_stock_items(self) -> list[dict[str, Any]]:
+        xml_resp = await self._post_xml(build_export_stock_items_xml(self.company_name))
+        return parse_stock_items_xml(xml_resp)
+
+    async def export_debtors(self) -> list[dict[str, Any]]:
+        xml_resp = await self._post_xml(build_export_debtors_xml(self.company_name))
+        return parse_debtors_xml(xml_resp)
+
+    async def create_sales_order(self, order: dict[str, Any]) -> TallyImportResult:
+        xml_body = build_sales_order_xml(
+            company_name=self.company_name,
+            order=order,
+            default_godown=self.default_godown,
+        )
+        xml_resp = await self._post_xml(xml_body)
+        result = parse_tally_import_response(xml_resp)
+        if result.line_error or (result.created == 0 and result.altered == 0):
+            raise TallyXMLError(result.line_error or "TallyPrime did not create Sales Order")
+        return result

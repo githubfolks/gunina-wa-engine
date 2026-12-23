@@ -1,0 +1,147 @@
+import asyncio
+import logging
+from dataclasses import dataclass
+
+from agent.cloud_client import CloudSyncClient, CloudSyncError
+from agent.config import AgentSettings
+from agent.offline_queue import OfflineQueueStore
+from agent.tally_xml import TallyXMLClient, TallyXMLError
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class SyncCycleReport:
+    inbound_catalog_synced: int = 0
+    inbound_customers_synced: int = 0
+    outbound_written: int = 0
+    outbound_acked: int = 0
+    outbound_failed: int = 0
+
+
+async def run_sync_cycle(
+    *,
+    tally: TallyXMLClient,
+    cloud: CloudSyncClient,
+    queue: OfflineQueueStore,
+) -> SyncCycleReport:
+    """Execute one resilient two-way sync cycle with local SQLite offline queueing."""
+    report = SyncCycleReport()
+
+    # 1. Heartbeat (non-fatal if offline)
+    try:
+        await cloud.heartbeat()
+    except CloudSyncError as exc:
+        logger.warning("Cloud heartbeat failed: %s", exc)
+
+    # 2. Export local TallyPrime data and stage into offline queue
+    try:
+        stock_items = await tally.export_stock_items()
+        if stock_items:
+            queue.enqueue_inbound_batch("catalog", {"items": stock_items})
+        debtors = await tally.export_debtors()
+        if debtors:
+            queue.enqueue_inbound_batch("customers", {"customers": debtors})
+    except TallyXMLError as exc:
+        logger.warning("TallyPrime inbound export failed: %s", exc)
+
+    # 3. Flush queued inbound batches to Cloud
+    for batch_id, batch_type, payload in queue.list_inbound_batches():
+        try:
+            if batch_type == "catalog":
+                await cloud.push_catalog(payload["items"])
+                report.inbound_catalog_synced += len(payload["items"])
+            elif batch_type == "customers":
+                await cloud.push_customers(payload["customers"])
+                report.inbound_customers_synced += len(payload["customers"])
+            queue.delete_inbound_batch(batch_id)
+        except CloudSyncError as exc:
+            logger.warning("Failed to flush inbound batch %s: %s", batch_id, exc)
+            break
+
+    # 4. Pull newly confirmed outbound orders from Cloud into local SQLite queue
+    try:
+        outbound_orders = await cloud.pull_outbound_orders()
+        for order in outbound_orders:
+            queue.upsert_outbound_order(order)
+    except CloudSyncError as exc:
+        logger.warning("Failed to pull outbound orders: %s", exc)
+
+    # 5. Process local outbound queue idempotently (never re-write already written vouchers!)
+    for entry in queue.list_pending_outbound():
+        order_ref = entry["order_reference"]
+        state = entry["state"]
+
+        if state == "queued":
+            try:
+                result = await tally.create_sales_order(entry["payload"])
+                voucher_id = result.last_voucher_id or order_ref
+                queue.mark_written_to_tally(order_ref, voucher_id)
+                report.outbound_written += 1
+                state = "written_to_tally"
+                entry["tally_voucher_id"] = voucher_id
+            except TallyXMLError as exc:
+                queue.mark_outbound_failed(order_ref, str(exc))
+                report.outbound_failed += 1
+                state = "failed"
+                entry["error_message"] = str(exc)
+
+        if state == "written_to_tally":
+            try:
+                await cloud.ack_outbound_order(
+                    order_reference=order_ref,
+                    status="synced",
+                    tally_voucher_id=entry["tally_voucher_id"],
+                )
+                queue.mark_outbound_acked(order_ref)
+                report.outbound_acked += 1
+            except CloudSyncError as exc:
+                logger.warning(
+                    "Cloud ACK failed for %s (will retry without re-writing Tally): %s",
+                    order_ref,
+                    exc,
+                )
+        elif state == "failed":
+            try:
+                await cloud.ack_outbound_order(
+                    order_reference=order_ref,
+                    status="failed",
+                    error_message=entry["error_message"],
+                )
+                queue.mark_outbound_acked(order_ref)
+            except CloudSyncError as exc:
+                logger.warning("Cloud failure-ACK failed for %s: %s", order_ref, exc)
+
+    return report
+
+
+async def run_forever() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    settings = AgentSettings()
+    tally = TallyXMLClient(
+        tally_url=settings.tally_xml_url,
+        company_name=settings.tally_company_name,
+        default_godown=settings.tally_default_godown,
+        timeout_seconds=settings.http_timeout_seconds,
+    )
+    cloud = CloudSyncClient(
+        base_url=settings.cloud_api_base_url,
+        device_token=settings.sync_agent_token,
+        timeout_seconds=settings.http_timeout_seconds,
+    )
+    queue = OfflineQueueStore(settings.sqlite_db_path)
+
+    logger.info(
+        "Gunina TallyPrime Sync Agent started (interval=%ss)", settings.sync_interval_seconds
+    )
+    while True:
+        try:
+            report = await run_sync_cycle(tally=tally, cloud=cloud, queue=queue)
+            logger.info("Sync cycle completed: %s", report)
+        except Exception as exc:  # pragma: no cover
+            logger.exception("Unhandled error in sync cycle: %s", exc)
+        await asyncio.sleep(settings.sync_interval_seconds)
+
+
+if __name__ == "__main__":
+    asyncio.run(run_forever())
