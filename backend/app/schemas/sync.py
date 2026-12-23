@@ -41,7 +41,8 @@ class InboundInvoicePayload(BaseModel):
     tally_voucher_no: str = Field(..., min_length=1, max_length=128)
     invoice_date: date
     amount: Decimal = Field(..., ge=Decimal("0.00"))
-    pdf_base64: str = Field(..., min_length=10)
+    # ~10 MB of PDF once decoded
+    pdf_base64: str = Field(..., min_length=10, max_length=14_000_000)
 
 
 class InboundInvoiceBatchRequest(BaseModel):

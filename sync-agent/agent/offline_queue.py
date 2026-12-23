@@ -110,6 +110,25 @@ class OfflineQueueStore:
             )
             return "queued"
 
+    def _set_state(self, order_reference: str, state: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE outbound_orders SET state = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE order_reference = ?
+                """,
+                (state, order_reference),
+            )
+
+    def mark_writing(self, order_reference: str) -> None:
+        """Persisted before sending the voucher to Tally. If the agent dies mid-write, the
+        order is found in this state and treated as an unknown outcome, never re-sent."""
+        self._set_state(order_reference, "writing")
+
+    def mark_queued(self, order_reference: str) -> None:
+        """Undo ``writing`` when the request provably never reached Tally."""
+        self._set_state(order_reference, "queued")
+
     def mark_written_to_tally(self, order_reference: str, tally_voucher_id: str) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -154,7 +173,7 @@ class OfflineQueueStore:
                 """
                 SELECT order_reference, payload_json, state, tally_voucher_id, error_message
                 FROM outbound_orders
-                WHERE state IN ('queued', 'written_to_tally', 'failed')
+                WHERE state IN ('queued', 'writing', 'written_to_tally', 'failed')
                 ORDER BY updated_at ASC
                 """
             ).fetchall()

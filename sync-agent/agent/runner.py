@@ -6,12 +6,25 @@ from typing import Any
 from agent.cloud_client import CloudSyncClient, CloudSyncError
 from agent.config import AgentSettings
 from agent.offline_queue import OfflineQueueStore
-from agent.tally_xml import TallyUnavailableError, TallyXMLClient, TallyXMLError
+from agent.tally_xml import (
+    TallyResponseLostError,
+    TallyUnavailableError,
+    TallyXMLClient,
+    TallyXMLError,
+)
 
 logger = logging.getLogger(__name__)
 
 # The Cloud API accepts at most 1000 rows per inbound request; stay well under it.
 INBOUND_CHUNK_SIZE = 500
+
+
+def unknown_outcome_message(order_reference: str) -> str:
+    return (
+        f"Outcome unknown: the sync agent lost TallyPrime's response while writing "
+        f"{order_reference}. Check whether Sales Order {order_reference} exists in TallyPrime "
+        "before requeueing, or it will be duplicated."
+    )
 
 
 def _chunk(rows: list[Any], size: int = INBOUND_CHUNK_SIZE) -> list[list[Any]]:
@@ -26,6 +39,8 @@ class SyncCycleReport:
     outbound_acked: int = 0
     outbound_failed: int = 0
     inbound_batches_dropped: int = 0
+    inbound_export_errors: int = 0
+    outbound_needs_review: int = 0
 
 
 async def run_sync_cycle(
@@ -44,19 +59,21 @@ async def run_sync_cycle(
         logger.warning("Cloud heartbeat failed: %s", exc)
 
     # 2. Export local TallyPrime data and stage into offline queue
-    try:
-        stock_items = await tally.export_stock_items()
-        if stock_items:
-            queue.replace_inbound_snapshot(
-                "catalog", [{"items": chunk} for chunk in _chunk(stock_items)]
-            )
-        debtors = await tally.export_debtors()
-        if debtors:
-            queue.replace_inbound_snapshot(
-                "customers", [{"customers": chunk} for chunk in _chunk(debtors)]
-            )
-    except TallyXMLError as exc:
-        logger.warning("TallyPrime inbound export failed: %s", exc)
+    #    Each export is independent: one failing must not block the other or the outbound
+    #    write-backs below.
+    exports = (
+        ("catalog", "items", tally.export_stock_items),
+        ("customers", "customers", tally.export_debtors),
+    )
+    for batch_type, key, export in exports:
+        try:
+            rows = await export()
+        except TallyXMLError as exc:
+            logger.warning("TallyPrime %s export failed: %s", batch_type, exc)
+            report.inbound_export_errors += 1
+            continue
+        if rows:
+            queue.replace_inbound_snapshot(batch_type, [{key: chunk} for chunk in _chunk(rows)])
 
     # 3. Flush queued inbound batches to Cloud
     for batch_id, batch_type, payload in queue.list_inbound_batches():
@@ -92,10 +109,20 @@ async def run_sync_cycle(
         order_ref = entry["order_reference"]
         state = entry["state"]
 
+        if state == "writing":
+            # The agent stopped mid-write (crash, power cut). The voucher may already be in
+            # Tally, so never re-send it; report it for a human to check.
+            message = unknown_outcome_message(order_ref)
+            queue.mark_outbound_failed(order_ref, message)
+            report.outbound_needs_review += 1
+            state = "failed"
+            entry["error_message"] = message
+
         if state == "queued" and tally_unavailable:
             continue  # keep queued; retry next cycle (still flush pending ACKs below)
 
         if state == "queued":
+            queue.mark_writing(order_ref)
             try:
                 result = await tally.create_sales_order(entry["payload"])
                 voucher_id = result.last_voucher_id or order_ref
@@ -106,8 +133,16 @@ async def run_sync_cycle(
             except TallyUnavailableError as exc:
                 # Tally closed / company not open: transient, never report as a failed order.
                 logger.warning("TallyPrime unavailable, will retry %s: %s", order_ref, exc)
+                queue.mark_queued(order_ref)
                 tally_unavailable = True
                 continue
+            except TallyResponseLostError as exc:
+                logger.error("Unknown TallyPrime outcome for %s: %s", order_ref, exc)
+                message = unknown_outcome_message(order_ref)
+                queue.mark_outbound_failed(order_ref, message)
+                report.outbound_needs_review += 1
+                state = "failed"
+                entry["error_message"] = message
             except TallyXMLError as exc:
                 queue.mark_outbound_failed(order_ref, str(exc))
                 report.outbound_failed += 1

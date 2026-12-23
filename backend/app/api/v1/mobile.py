@@ -1,18 +1,33 @@
+import re
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, require_roles
+from app.api.deps import (
+    bearer_scheme,
+    get_current_user,
+    load_active_user_from_claims,
+    require_roles,
+)
 from app.core.database import get_db
+from app.core.security import (
+    INVOICE_DOWNLOAD_TOKEN_TTL,
+    INVOICE_DOWNLOAD_TOKEN_TYPE,
+    create_invoice_download_token,
+    decode_token,
+)
 from app.models.audit import AuditLog
 from app.models.catalog import Customer
 from app.models.order import Invoice, Order, OrderStatus, Task, TaskStatus, TaskType
 from app.models.tenant import Tenant, User, UserRole
 from app.schemas.mobile import (
     CustomerLedgerRead,
+    InvoiceDownloadLink,
     InvoiceRead,
     RegisterDeviceTokenRequest,
     TaskStatusUpdateRequest,
@@ -105,28 +120,84 @@ async def list_invoices(
     return [InvoiceRead.model_validate(inv) for inv in invoices]
 
 
-@router.get("/invoices/{invoice_id}/download")
-async def download_invoice_pdf(
-    invoice_id: uuid.UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    storage: MediaStorage = Depends(get_media_storage),
-) -> Response:
+async def _get_visible_invoice(db: AsyncSession, user: User, invoice_id: uuid.UUID) -> Invoice:
+    """Invoice in the user's tenant that they may see (dealers: only their own)."""
     inv = (
         await db.execute(
             select(Invoice).where(
                 Invoice.id == invoice_id,
-                Invoice.tenant_id == current_user.tenant_id,
+                Invoice.tenant_id == user.tenant_id,
             )
         )
     ).scalar_one_or_none()
-    if inv is None:
+    if inv is None or (
+        is_dealer(user) and inv.customer_id not in await dealer_customer_ids(db, user)
+    ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
+    return inv
 
-    if is_dealer(current_user):
-        if inv.customer_id not in await dealer_customer_ids(db, current_user):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
 
+async def _get_invoice_downloader(
+    invoice_id: uuid.UUID,
+    token: str | None = Query(default=None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    """Authenticate with a bearer access token, or with a signed download link token that is
+    valid only for this invoice."""
+    if credentials is not None and credentials.credentials:
+        return await get_current_user(credentials, db)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication credentials were not provided",
+        )
+    try:
+        payload = decode_token(token)
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired download link"
+        ) from exc
+    if (
+        payload.get("type") != INVOICE_DOWNLOAD_TOKEN_TYPE
+        or payload.get("invoice_id") != str(invoice_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired download link"
+        )
+    return await load_active_user_from_claims(db, payload)
+
+
+@router.post("/invoices/{invoice_id}/download-link", response_model=InvoiceDownloadLink)
+async def create_invoice_download_link(
+    invoice_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> InvoiceDownloadLink:
+    """Return a short-lived link the app can open in the system browser / PDF viewer."""
+    await _get_visible_invoice(db, current_user, invoice_id)
+    token = create_invoice_download_token(
+        user_id=current_user.id,
+        tenant_id=current_user.tenant_id,
+        role=current_user.role,
+        invoice_id=invoice_id,
+    )
+    return InvoiceDownloadLink(
+        download_path=f"/invoices/{invoice_id}/download?token={token}",
+        expires_in_seconds=int(INVOICE_DOWNLOAD_TOKEN_TTL.total_seconds()),
+    )
+
+
+@router.get("/invoices/{invoice_id}/download")
+async def download_invoice_pdf(
+    invoice_id: uuid.UUID,
+    current_user: User = Depends(_get_invoice_downloader),
+    db: AsyncSession = Depends(get_db),
+    storage: MediaStorage = Depends(get_media_storage),
+) -> Response:
+    # Permissions are re-checked on every download, so a link stops working if the user is
+    # deactivated or loses access to the invoice.
+    inv = await _get_visible_invoice(db, current_user, invoice_id)
     try:
         pdf_bytes = await storage.get_bytes(inv.pdf_object_key)
     except FileNotFoundError as exc:
@@ -134,11 +205,15 @@ async def download_invoice_pdf(
             status_code=status.HTTP_404_NOT_FOUND, detail="Invoice PDF file not available"
         ) from exc
 
-    safe_name = inv.tally_voucher_no.replace("/", "_")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", inv.tally_voucher_no) or "invoice"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}.pdf"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}.pdf"',
+            "Cache-Control": "private, no-store",
+            "Referrer-Policy": "no-referrer",
+        },
     )
 
 

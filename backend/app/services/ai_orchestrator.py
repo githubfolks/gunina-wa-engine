@@ -31,6 +31,11 @@ from app.services.rag_service import search_catalog_items, search_store_policies
 
 logger = logging.getLogger(__name__)
 
+AI_FAILURE_REPLY = (
+    "Sorry, we couldn't process your message just now. "
+    "Our team has been notified and will get back to you shortly."
+)
+
 
 @dataclass
 class OrchestrationOutcome:
@@ -109,6 +114,7 @@ async def process_ready_webhook_event(
     embedding_provider: EmbeddingProvider | None = None,
     storage: MediaStorage | None = None,
     wa_client: MetaWhatsAppClient | None = None,
+    final_attempt: bool = True,
 ) -> OrchestrationOutcome:
     """Execute Layer 2 multimodal parsing, RAG grounding, and deterministic order transitions.
 
@@ -116,6 +122,11 @@ async def process_ready_webhook_event(
     the event row lock + ``processed`` check make re-runs no-ops, and the lock on the
     customer's single conversation row serializes their messages so drafts, confirmations
     and credit checks cannot race. All state changes for one event commit in one transaction.
+
+    On an AI/provider failure nothing from this message is kept and the error is re-raised.
+    A transient failure on a non-final attempt leaves the event ``ready_for_ai`` so the
+    worker can retry; otherwise the event becomes ``ai_failed`` and the customer gets a
+    fallback reply instead of silence.
     """
     event = (
         await db.execute(
@@ -180,25 +191,24 @@ async def process_ready_webhook_event(
             extraction_provider=extraction_provider,
             storage=media_storage,
         )
-    except (AIProviderError, FileNotFoundError, ValueError) as exc:
-        logger.warning(
-            "Layer 2 AI processing failed",
-            extra={"extra_data": {"event_id": str(event.id), "error": str(exc)}},
+        outcome = await _apply_state_transition(
+            db=db,
+            tenant=tenant,
+            customer=customer,
+            conv=conv,
+            event=event,
+            extraction=extraction,
+            embedding_provider=embedding_provider,
         )
-        event.processing_status = "ai_failed"
-        event.error_message = str(exc)
-        await db.commit()
+    except (AIProviderError, FileNotFoundError, ValueError) as exc:
+        await _handle_ai_failure(
+            db,
+            webhook_event_id=webhook_event_id,
+            exc=exc,
+            final_attempt=final_attempt,
+            wa_client=wa_client,
+        )
         raise
-
-    outcome = await _apply_state_transition(
-        db=db,
-        tenant=tenant,
-        customer=customer,
-        conv=conv,
-        event=event,
-        extraction=extraction,
-        embedding_provider=embedding_provider,
-    )
 
     event.processing_status = "processed"
     event.error_message = None
@@ -206,6 +216,59 @@ async def process_ready_webhook_event(
 
     await _send_reply_if_configured(tenant, customer.whatsapp_phone, outcome.reply_text, wa_client)
     return outcome
+
+
+def is_retryable_ai_error(exc: BaseException) -> bool:
+    return isinstance(exc, AIProviderError) and exc.transient
+
+
+async def _handle_ai_failure(
+    db: AsyncSession,
+    *,
+    webhook_event_id: uuid.UUID,
+    exc: BaseException,
+    final_attempt: bool,
+    wa_client: MetaWhatsAppClient | None,
+) -> None:
+    """Discard partial work from this message, record the failure, and tell the customer
+    when no retry will follow.
+
+    Note: the rollback expires every object loaded in ``db``; callers must not read ORM
+    attributes from this session afterwards without re-selecting (the worker doesn't).
+    """
+    will_retry = not final_attempt and is_retryable_ai_error(exc)
+    logger.warning(
+        "Layer 2 AI processing failed",
+        extra={
+            "extra_data": {
+                "event_id": str(webhook_event_id),
+                "error": str(exc),
+                "will_retry": will_retry,
+            }
+        },
+    )
+    await db.rollback()  # drops any flushed draft/order changes and releases row locks
+
+    event = (
+        await db.execute(
+            select(WebhookEvent)
+            .where(WebhookEvent.id == webhook_event_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    event.processing_status = "ready_for_ai" if will_retry else "ai_failed"
+    event.error_message = str(exc)[:2000]
+    await db.commit()
+
+    if not will_retry:
+        tenant = (
+            await db.execute(
+                select(Tenant)
+                .where(Tenant.id == event.tenant_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        await _send_reply_if_configured(tenant, event.sender_phone, AI_FAILURE_REPLY, wa_client)
 
 
 async def _extract_from_event(

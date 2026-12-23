@@ -14,41 +14,39 @@ import { useAuth } from "../context/AuthContext";
 import type { TaskItem } from "../types/api";
 
 export const ApprovalsScreen: React.FC = () => {
-  const { accessToken } = useAuth();
+  const { withAuth } = useAuth();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actingId, setActingId] = useState<string | null>(null);
 
   const loadTasks = useCallback(async () => {
-    if (!accessToken) return;
     setError(null);
     try {
-      const data = await apiClient.listTasks(accessToken, {
+      const data = await withAuth((token) => apiClient.listTasks(token, {
         task_type: "credit_approval",
         status: "open",
-      });
+      }));
       setTasks(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load approval tasks");
     } finally {
       setLoading(false);
     }
-  }, [accessToken]);
+  }, [withAuth]);
 
   useEffect(() => {
     void loadTasks();
   }, [loadTasks]);
 
   const handleDecision = async (taskId: string, decision: "approve" | "reject") => {
-    if (!accessToken) return;
     setActingId(taskId);
     setError(null);
     try {
       if (decision === "approve") {
-        await apiClient.approveCreditTask(accessToken, taskId);
+        await withAuth((token) => apiClient.approveCreditTask(token, taskId));
       } else {
-        await apiClient.rejectCreditTask(accessToken, taskId);
+        await withAuth((token) => apiClient.rejectCreditTask(token, taskId));
       }
       await loadTasks();
     } catch (err) {

@@ -9,11 +9,49 @@ from app.schemas.ai import AIExtractionResult
 
 
 class AIProviderError(RuntimeError):
-    """Raised when an upstream AI provider call fails or returns invalid data."""
+    """Raised when an upstream AI provider call fails or returns invalid data.
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    ``transient`` marks failures worth retrying later (network errors, timeouts, 429, 5xx);
+    anything else (bad config, invalid input, unusable output) will fail the same way again.
+    """
+
+    def __init__(
+        self, message: str, status_code: int | None = None, *, transient: bool = False
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.transient = transient
+
+
+def _is_transient_status(status_code: int) -> bool:
+    return status_code == 429 or status_code >= 500
+
+
+async def _post(
+    external_client: httpx.AsyncClient | None,
+    url: str,
+    *,
+    timeout: float,
+    provider: str,
+    **kwargs: Any,
+) -> httpx.Response:
+    """POST via the injected client (tests) or a short-lived one, normalizing failures."""
+    try:
+        if external_client is not None:
+            resp = await external_client.post(url, timeout=timeout, **kwargs)
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(url, **kwargs)
+    except httpx.HTTPError as exc:
+        raise AIProviderError(f"{provider} request failed: {exc!r}", transient=True) from exc
+
+    if resp.status_code >= 400:
+        raise AIProviderError(
+            f"{provider} error ({resp.status_code})",
+            status_code=resp.status_code,
+            transient=_is_transient_status(resp.status_code),
+        )
+    return resp
 
 
 class STTProvider(Protocol):
@@ -110,18 +148,10 @@ class SarvamSTTAdapter:
         files = {"file": ("voice_note.ogg", audio_bytes, clean_mime)}
         data = {"model": self.model, "mode": self.mode}
 
-        if self._external_client is not None:
-            resp = await self._external_client.post(
-                url, headers=headers, files=files, data=data, timeout=self.timeout_seconds
-            )
-        else:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                resp = await client.post(url, headers=headers, files=files, data=data)
-
-        if resp.status_code >= 400:
-            raise AIProviderError(
-                f"Sarvam STT error ({resp.status_code})", status_code=resp.status_code
-            )
+        resp = await _post(
+            self._external_client, url, timeout=self.timeout_seconds, provider="Sarvam STT",
+            headers=headers, files=files, data=data,
+        )
 
         body = resp.json()
         transcript = (body.get("transcript") or "").strip()
@@ -163,18 +193,10 @@ class GeminiEmbeddingAdapter:
             "outputDimensionality": self.output_dimensionality,
         }
 
-        if self._external_client is not None:
-            resp = await self._external_client.post(
-                url, headers=headers, json=payload, timeout=self.timeout_seconds
-            )
-        else:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-
-        if resp.status_code >= 400:
-            raise AIProviderError(
-                f"Gemini embedContent error ({resp.status_code})", status_code=resp.status_code
-            )
+        resp = await _post(
+            self._external_client, url, timeout=self.timeout_seconds,
+            provider="Gemini embedContent", headers=headers, json=payload,
+        )
 
         values = (resp.json().get("embedding") or {}).get("values")
         if not isinstance(values, list) or len(values) != self.output_dimensionality:
@@ -216,19 +238,10 @@ class GeminiExtractionAdapter:
             },
         }
 
-        if self._external_client is not None:
-            resp = await self._external_client.post(
-                url, headers=headers, json=payload, timeout=self.timeout_seconds
-            )
-        else:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-
-        if resp.status_code >= 400:
-            raise AIProviderError(
-                f"Gemini generateContent error ({resp.status_code})",
-                status_code=resp.status_code,
-            )
+        resp = await _post(
+            self._external_client, url, timeout=self.timeout_seconds,
+            provider="Gemini generateContent", headers=headers, json=payload,
+        )
 
         body = resp.json()
         try:

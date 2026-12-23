@@ -1,10 +1,12 @@
 import base64
 import binascii
+import hashlib
+import re
 import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import and_, case, null, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -51,6 +53,17 @@ async def sync_inbound_catalog(
     started = datetime.now(UTC)
     processed = 0
     for item in items:
+        name = item.tally_item_name.strip()
+        unit = item.unit.strip()
+        sku = item.sku.strip()
+        # Keep the embedding only if the text it was built from is unchanged; otherwise
+        # clear it so the embedding job regenerates it.
+        embedding_still_valid = and_(
+            CatalogItem.tally_item_name == name,
+            CatalogItem.aliases == item.aliases,
+            CatalogItem.unit == unit,
+            CatalogItem.sku == sku,
+        )
         stmt = (
             pg_insert(CatalogItem)
             .values(
@@ -77,6 +90,9 @@ async def sync_inbound_catalog(
                     "gst_rate": item.gst_rate,
                     "stock_qty": item.stock_qty,
                     "is_active": item.is_active,
+                    "embedding": case(
+                        (embedding_still_valid, CatalogItem.embedding), else_=null()
+                    ),
                     "updated_at": datetime.now(UTC),
                 },
             )
@@ -167,6 +183,17 @@ async def sync_inbound_customers(
     return InboundSyncSummary(processed=processed, failed=failed, errors=errors)
 
 
+_UNSAFE_KEY_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def invoice_pdf_key(tenant_id: uuid.UUID, voucher_no: str) -> str:
+    """Storage key for an invoice PDF. The readable part is sanitized (so ``A/1`` and ``A_1``
+    look alike); the hash of the exact voucher number keeps their files distinct."""
+    readable = _UNSAFE_KEY_CHARS.sub("_", voucher_no).strip("._")[:80] or "invoice"
+    digest = hashlib.sha256(voucher_no.encode("utf-8")).hexdigest()[:12]
+    return f"{tenant_id}/invoices/{readable}-{digest}.pdf"
+
+
 async def sync_inbound_invoices(
     db: AsyncSession,
     *,
@@ -212,19 +239,39 @@ async def sync_inbound_invoices(
             errors.append(f"Invalid base64 PDF for voucher {inv.tally_voucher_no}")
             continue
 
-        safe_voucher = inv.tally_voucher_no.replace("/", "_").replace("..", "_")
-        key = f"{agent.tenant_id}/invoices/{safe_voucher}.pdf"
-        stored_key = await media_storage.put_bytes(key, pdf_bytes, "application/pdf")
+        if not pdf_bytes.startswith(b"%PDF-"):
+            failed += 1
+            errors.append(f"Attachment is not a PDF for voucher {inv.tally_voucher_no}")
+            continue
 
-        db.add(
-            Invoice(
+        voucher_no = inv.tally_voucher_no.strip()
+        stored_key = await media_storage.put_bytes(
+            invoice_pdf_key(agent.tenant_id, voucher_no), pdf_bytes, "application/pdf"
+        )
+
+        # Re-syncing a voucher (agent retry, amended invoice) updates the existing row.
+        await db.execute(
+            pg_insert(Invoice)
+            .values(
+                id=uuid.uuid4(),
                 tenant_id=agent.tenant_id,
                 customer_id=customer.id,
                 order_id=order_id,
-                tally_voucher_no=inv.tally_voucher_no.strip(),
+                tally_voucher_no=voucher_no,
                 invoice_date=inv.invoice_date,
                 amount=inv.amount,
                 pdf_object_key=stored_key,
+            )
+            .on_conflict_do_update(
+                constraint="uq_invoices_tenant_voucher_no",
+                set_={
+                    "customer_id": customer.id,
+                    "order_id": order_id,
+                    "invoice_date": inv.invoice_date,
+                    "amount": inv.amount,
+                    "pdf_object_key": stored_key,
+                    "updated_at": datetime.now(UTC),
+                },
             )
         )
         processed += 1

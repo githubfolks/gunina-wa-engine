@@ -13,23 +13,22 @@ import { useAuth } from "../context/AuthContext";
 import type { OrderItemSummary } from "../types/api";
 
 export const OrdersScreen: React.FC = () => {
-  const { accessToken } = useAuth();
+  const { withAuth } = useAuth();
   const [orders, setOrders] = useState<OrderItemSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const loadOrders = useCallback(async () => {
-    if (!accessToken) return;
     setError(null);
     try {
-      const data = await apiClient.listOrders(accessToken);
+      const data = await withAuth((token) => apiClient.listOrders(token));
       setOrders(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load orders");
     } finally {
       setLoading(false);
     }
-  }, [accessToken]);
+  }, [withAuth]);
 
   useEffect(() => {
     void loadOrders();

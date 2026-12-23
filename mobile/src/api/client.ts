@@ -1,6 +1,7 @@
 import { APP_CONFIG } from "../config/env";
 import type {
   CustomerLedger,
+  InvoiceDownloadLink,
   InvoiceItem,
   OrderItemSummary,
   TaskItem,
@@ -67,6 +68,12 @@ export const apiClient = {
       body: { tenant_slug: tenantSlug, email, password },
     }),
 
+  refresh: (refreshToken: string) =>
+    request<TokenPair>("/auth/refresh", {
+      method: "POST",
+      body: { refresh_token: refreshToken },
+    }),
+
   me: (token: string) => request<UserProfile>("/auth/me", { token }),
 
   registerDeviceToken: (token: string, fcmToken: string) =>
@@ -124,6 +131,12 @@ export const apiClient = {
 
   listInvoices: (token: string) => request<InvoiceItem[]>("/invoices", { token }),
 
-  invoiceDownloadUrl: (invoiceId: string) =>
-    `${APP_CONFIG.apiBaseUrl}/invoices/${invoiceId}/download`,
+  /** Short-lived signed URL the system browser can open without an Authorization header. */
+  createInvoiceDownloadUrl: async (token: string, invoiceId: string): Promise<string> => {
+    const link = await request<InvoiceDownloadLink>(
+      `/invoices/${encodeURIComponent(invoiceId)}/download-link`,
+      { method: "POST", token }
+    );
+    return `${APP_CONFIG.apiBaseUrl}${link.download_path}`;
+  },
 };

@@ -192,6 +192,9 @@ class Task(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
 
 class Invoice(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     __tablename__ = "invoices"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "tally_voucher_no", name="uq_invoices_tenant_voucher_no"),
+    )
 
     customer_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
