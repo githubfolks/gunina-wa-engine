@@ -1,0 +1,405 @@
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+
+from fastapi import HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.integrations.ai_providers import EmbeddingProvider
+from app.models.audit import AuditLog
+from app.models.catalog import CatalogItem, Customer
+from app.models.order import (
+    ErpSyncStatus,
+    Order,
+    OrderItem,
+    OrderStatus,
+    Task,
+    TaskStatus,
+    TaskType,
+)
+from app.models.tenant import Tenant, User, UserRole
+from app.schemas.ai import ExtractedLineItem
+from app.services.rag_service import resolve_catalog_item
+
+TWO_PLACES = Decimal("0.01")
+
+
+def _money(value: Decimal) -> Decimal:
+    return value.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+
+
+@dataclass
+class PricedLineItem:
+    catalog_item_id: uuid.UUID
+    sku: str
+    item_name: str
+    quantity: Decimal
+    unit: str
+    unit_price: Decimal
+    line_total: Decimal
+    available_stock: Decimal
+
+
+@dataclass
+class StockShortfallWarning:
+    sku: str
+    item_name: str
+    requested_qty: Decimal
+    available_stock: Decimal
+    unit: str
+
+
+@dataclass
+class PricedDraftResult:
+    priced_items: list[PricedLineItem]
+    unmapped_items: list[str]
+    stock_warnings: list[StockShortfallWarning]
+    subtotal: Decimal
+
+
+@dataclass
+class FinalizedOrderResult:
+    order: Order
+    task: Task
+    requires_credit_approval: bool
+
+
+async def price_draft_items(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    extracted_items: list[ExtractedLineItem],
+    embedding_provider: EmbeddingProvider | None = None,
+) -> PricedDraftResult:
+    """Resolve and price items strictly from verified tenant CatalogItems (BR-01)."""
+    priced: list[PricedLineItem] = []
+    unmapped: list[str] = []
+    warnings: list[StockShortfallWarning] = []
+    subtotal = Decimal("0.00")
+
+    for req in extracted_items:
+        item: CatalogItem | None = await resolve_catalog_item(
+            db,
+            tenant_id=tenant_id,
+            raw_item_name=req.raw_item_name,
+            embedding_provider=embedding_provider,
+        )
+        if item is None:
+            unmapped.append(req.raw_item_name)
+            continue
+
+        unit_price = _money(Decimal(item.base_price))
+        line_total = _money(Decimal(req.quantity) * unit_price)
+        subtotal = _money(subtotal + line_total)
+
+        priced.append(
+            PricedLineItem(
+                catalog_item_id=item.id,
+                sku=item.sku,
+                item_name=item.tally_item_name,
+                quantity=Decimal(req.quantity),
+                unit=item.unit,
+                unit_price=unit_price,
+                line_total=line_total,
+                available_stock=Decimal(item.stock_qty),
+            )
+        )
+
+        if Decimal(req.quantity) > Decimal(item.stock_qty):
+            warnings.append(
+                StockShortfallWarning(
+                    sku=item.sku,
+                    item_name=item.tally_item_name,
+                    requested_qty=Decimal(req.quantity),
+                    available_stock=Decimal(item.stock_qty),
+                    unit=item.unit,
+                )
+            )
+
+    return PricedDraftResult(
+        priced_items=priced,
+        unmapped_items=unmapped,
+        stock_warnings=warnings,
+        subtotal=subtotal,
+    )
+
+
+async def calculate_effective_exposure(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    customer: Customer,
+) -> Decimal:
+    """Sum Tally ledger balance + un-synced open orders to prevent split-order credit bypass."""
+    open_orders_stmt = select(func.coalesce(func.sum(Order.total_amount), Decimal("0.00"))).where(
+        Order.tenant_id == tenant_id,
+        Order.customer_id == customer.id,
+        Order.status.in_([OrderStatus.PENDING_APPROVAL.value, OrderStatus.CONFIRMED.value]),
+        Order.erp_sync_status != ErpSyncStatus.SYNCED.value,
+    )
+    open_orders_total = (await db.execute(open_orders_stmt)).scalar_one()
+    return _money(Decimal(customer.ledger_balance) + Decimal(open_orders_total))
+
+
+def is_erp_snapshot_stale(
+    *,
+    tenant: Tenant,
+    customer: Customer,
+    now: datetime | None = None,
+) -> bool:
+    """BR-03: flag when customer ERP snapshot is older than tenant stale threshold."""
+    if customer.last_synced_at is None:
+        return True
+    current = now or datetime.now(UTC)
+    synced_at = customer.last_synced_at
+    if synced_at.tzinfo is None:
+        synced_at = synced_at.replace(tzinfo=UTC)
+    return (current - synced_at) > timedelta(minutes=tenant.stale_sync_threshold_min)
+
+
+async def finalize_confirmed_order(
+    db: AsyncSession,
+    *,
+    tenant: Tenant,
+    customer: Customer,
+    priced_draft: PricedDraftResult,
+    raw_input_media_urls: list[str] | None = None,
+) -> FinalizedOrderResult:
+    """Create order + items + mobile task atomically, enforcing BR-01, BR-02, BR-03."""
+    if not priced_draft.priced_items:
+        raise ValueError("Cannot finalize an order with zero verified items")
+    if priced_draft.unmapped_items:
+        raise ValueError("Cannot finalize an order containing unmapped catalog items")
+
+    exposure = await calculate_effective_exposure(db, tenant_id=tenant.id, customer=customer)
+    credit_limit = _money(Decimal(customer.credit_limit))
+    order_total = _money(priced_draft.subtotal)
+    stale = is_erp_snapshot_stale(tenant=tenant, customer=customer)
+
+    # BR-02: Over credit limit -> pending_approval + credit_approval task + hold Tally write-back
+    requires_approval = (exposure + order_total) > credit_limit
+
+    order_reference = f"ORD-{uuid.uuid4().hex[:12].upper()}"
+    order = Order(
+        tenant_id=tenant.id,
+        order_reference=order_reference,
+        customer_id=customer.id,
+        status=(
+            OrderStatus.PENDING_APPROVAL.value
+            if requires_approval
+            else OrderStatus.CONFIRMED.value
+        ),
+        subtotal=order_total,
+        tax_amount=Decimal("0.00"),  # TallyPrime computes GST on Sales Order / Invoice
+        total_amount=order_total,
+        credit_limit_snapshot=credit_limit,
+        exposure_snapshot=exposure,
+        is_stale_erp_snapshot=stale,
+        erp_sync_status=(
+            ErpSyncStatus.NOT_READY.value if requires_approval else ErpSyncStatus.QUEUED.value
+        ),
+        raw_input_media_urls=raw_input_media_urls or [],
+    )
+    db.add(order)
+    await db.flush()
+
+    for line in priced_draft.priced_items:
+        db.add(
+            OrderItem(
+                tenant_id=tenant.id,
+                order_id=order.id,
+                catalog_item_id=line.catalog_item_id,
+                item_name_snapshot=line.item_name,
+                quantity=line.quantity,
+                unit=line.unit,
+                unit_price=line.unit_price,
+                line_total=line.line_total,
+            )
+        )
+
+    if requires_approval:
+        task = Task(
+            tenant_id=tenant.id,
+            order_id=order.id,
+            task_type=TaskType.CREDIT_APPROVAL.value,
+            assigned_role=UserRole.MANAGER.value,
+            status=TaskStatus.OPEN.value,
+            notes=(
+                f"Credit limit exceeded: exposure {exposure} + order {order_total} "
+                f"> limit {credit_limit}"
+            ),
+        )
+    else:
+        task = Task(
+            tenant_id=tenant.id,
+            order_id=order.id,
+            task_type=TaskType.DISPATCH.value,
+            assigned_role=UserRole.SALES_REP.value,
+            assigned_user_id=customer.assigned_sales_rep_id,
+            status=TaskStatus.OPEN.value,
+        )
+
+    db.add(task)
+    await db.flush()
+
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_type="customer_whatsapp",
+            actor_id=str(customer.id),
+            action="order.created",
+            entity_type="order",
+            entity_id=str(order.id),
+            after_state={
+                "order_reference": order.order_reference,
+                "status": order.status,
+                "erp_sync_status": order.erp_sync_status,
+                "total_amount": str(order.total_amount),
+                "is_stale_erp_snapshot": stale,
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(order)
+    await db.refresh(task)
+    return FinalizedOrderResult(
+        order=order,
+        task=task,
+        requires_credit_approval=requires_approval,
+    )
+
+
+async def approve_credit_task(
+    db: AsyncSession,
+    *,
+    actor: User,
+    task_id: uuid.UUID,
+    notes: str | None = None,
+) -> tuple[Task, Order]:
+    """Approve a BR-02 pending-approval task and release the order for TallyPrime write-back."""
+    task_stmt = select(Task).where(
+        Task.id == task_id,
+        Task.tenant_id == actor.tenant_id,
+        Task.task_type == TaskType.CREDIT_APPROVAL.value,
+    )
+    task = (await db.execute(task_stmt)).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Approval task not found"
+        )
+    if task.status != TaskStatus.OPEN.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Approval task is already {task.status}",
+        )
+
+    order = (
+        await db.execute(
+            select(Order).where(Order.id == task.order_id, Order.tenant_id == actor.tenant_id)
+        )
+    ).scalar_one()
+
+    now = datetime.now(UTC)
+    before_status = order.status
+
+    task.status = TaskStatus.APPROVED.value
+    task.acted_by = actor.id
+    task.acted_at = now
+    if notes:
+        task.notes = notes
+
+    order.status = OrderStatus.CONFIRMED.value
+    order.erp_sync_status = ErpSyncStatus.QUEUED.value
+    order.approved_by = actor.id
+    order.approved_at = now
+
+    db.add(
+        Task(
+            tenant_id=actor.tenant_id,
+            order_id=order.id,
+            task_type=TaskType.DISPATCH.value,
+            assigned_role=UserRole.SALES_REP.value,
+            status=TaskStatus.OPEN.value,
+        )
+    )
+    db.add(
+        AuditLog(
+            tenant_id=actor.tenant_id,
+            actor_type="user",
+            actor_id=str(actor.id),
+            action="order.credit_approved",
+            entity_type="order",
+            entity_id=str(order.id),
+            before_state={
+                "status": before_status,
+                "erp_sync_status": ErpSyncStatus.NOT_READY.value,
+            },
+            after_state={"status": order.status, "erp_sync_status": order.erp_sync_status},
+        )
+    )
+    await db.commit()
+    await db.refresh(task)
+    await db.refresh(order)
+    return task, order
+
+
+async def reject_credit_task(
+    db: AsyncSession,
+    *,
+    actor: User,
+    task_id: uuid.UUID,
+    notes: str | None = None,
+) -> tuple[Task, Order]:
+    """Reject a BR-02 pending-approval task; order stays blocked from TallyPrime write-back."""
+    task_stmt = select(Task).where(
+        Task.id == task_id,
+        Task.tenant_id == actor.tenant_id,
+        Task.task_type == TaskType.CREDIT_APPROVAL.value,
+    )
+    task = (await db.execute(task_stmt)).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Approval task not found"
+        )
+    if task.status != TaskStatus.OPEN.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Approval task is already {task.status}",
+        )
+
+    order = (
+        await db.execute(
+            select(Order).where(Order.id == task.order_id, Order.tenant_id == actor.tenant_id)
+        )
+    ).scalar_one()
+
+    now = datetime.now(UTC)
+    before_status = order.status
+
+    task.status = TaskStatus.REJECTED.value
+    task.acted_by = actor.id
+    task.acted_at = now
+    if notes:
+        task.notes = notes
+
+    order.status = OrderStatus.REJECTED.value
+    order.erp_sync_status = ErpSyncStatus.NOT_READY.value
+
+    db.add(
+        AuditLog(
+            tenant_id=actor.tenant_id,
+            actor_type="user",
+            actor_id=str(actor.id),
+            action="order.credit_rejected",
+            entity_type="order",
+            entity_id=str(order.id),
+            before_state={"status": before_status},
+            after_state={"status": order.status, "erp_sync_status": order.erp_sync_status},
+        )
+    )
+    await db.commit()
+    await db.refresh(task)
+    await db.refresh(order)
+    return task, order

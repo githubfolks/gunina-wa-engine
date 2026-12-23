@@ -1,0 +1,419 @@
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.security import decrypt_secret
+from app.integrations.ai_providers import (
+    AIProviderError,
+    EmbeddingProvider,
+    OrderExtractionProvider,
+    STTProvider,
+)
+from app.integrations.whatsapp_client import MetaWhatsAppClient, WhatsAppAPIError
+from app.models.catalog import Customer
+from app.models.order import Conversation, ConversationState, WebhookEvent
+from app.models.tenant import Tenant
+from app.schemas.ai import AIExtractionResult, CustomerIntent, ExtractedLineItem
+from app.services.media_storage import MediaStorage, get_media_storage
+from app.services.order_engine import (
+    PricedDraftResult,
+    finalize_confirmed_order,
+    price_draft_items,
+)
+from app.services.rag_service import search_catalog_items, search_store_policies
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class OrchestrationOutcome:
+    reply_text: str
+    conversation_state: str
+    order_reference: str | None = None
+    requires_credit_approval: bool = False
+    escalated: bool = False
+
+
+def _format_confirmation_summary(priced: PricedDraftResult) -> str:
+    lines = ["Order Summary (verified catalog rates):"]
+    for item in priced.priced_items:
+        lines.append(
+            f"- {item.item_name} ({item.sku}): {item.quantity} {item.unit} x "
+            f"Rs.{item.unit_price} = Rs.{item.line_total}"
+        )
+    lines.append(f"Subtotal: Rs.{priced.subtotal} (+ GST as applicable)")
+
+    if priced.stock_warnings:
+        lines.append("")
+        lines.append("Low stock notice:")
+        for w in priced.stock_warnings:
+            lines.append(
+                f"- {w.item_name}: requested {w.requested_qty} {w.unit}, "
+                f"currently synced stock {w.available_stock} {w.unit}."
+            )
+        lines.append("Reply with updated quantities to adjust, or reply 'CONFIRM' to proceed.")
+    else:
+        lines.append("Reply 'CONFIRM' to place this order or 'CANCEL' to discard.")
+    return "\n".join(lines)
+
+
+async def _get_or_create_conversation(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    customer: Customer,
+) -> Conversation:
+    stmt = select(Conversation).where(
+        Conversation.tenant_id == tenant_id,
+        Conversation.customer_id == customer.id,
+    )
+    conv = (await db.execute(stmt)).scalar_one_or_none()
+    if conv is None:
+        conv = Conversation(
+            tenant_id=tenant_id,
+            customer_id=customer.id,
+            wa_thread_id=customer.whatsapp_phone,
+            state=ConversationState.IDLE.value,
+            draft_payload={},
+        )
+        db.add(conv)
+        await db.flush()
+    return conv
+
+
+async def process_ready_webhook_event(
+    db: AsyncSession,
+    *,
+    webhook_event_id: uuid.UUID,
+    stt_provider: STTProvider,
+    extraction_provider: OrderExtractionProvider,
+    embedding_provider: EmbeddingProvider | None = None,
+    storage: MediaStorage | None = None,
+    wa_client: MetaWhatsAppClient | None = None,
+) -> OrchestrationOutcome:
+    """Execute Layer 2 multimodal parsing, RAG grounding, and deterministic order transitions."""
+    event = (
+        await db.execute(select(WebhookEvent).where(WebhookEvent.id == webhook_event_id))
+    ).scalar_one_or_none()
+    if event is None:
+        raise LookupError(f"WebhookEvent not found: {webhook_event_id}")
+
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == event.tenant_id))
+    ).scalar_one()
+
+    customer = (
+        await db.execute(
+            select(Customer).where(
+                Customer.tenant_id == tenant.id,
+                Customer.whatsapp_phone == event.sender_phone,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if customer is None:
+        outcome = OrchestrationOutcome(
+            reply_text=(
+                "Your WhatsApp number is not yet linked to a registered account. "
+                "Please contact our sales desk for assistance."
+            ),
+            conversation_state=ConversationState.ESCALATED.value,
+            escalated=True,
+        )
+        event.processing_status = "processed"
+        await db.commit()
+        await _send_reply_if_configured(tenant, event.sender_phone, outcome.reply_text, wa_client)
+        return outcome
+
+    conv = await _get_or_create_conversation(db, tenant_id=tenant.id, customer=customer)
+    conv.last_customer_msg_at = datetime.now(UTC)
+
+    catalog_preview = await search_catalog_items(db, tenant_id=tenant.id, limit=25)
+    catalog_context = [f"{c.sku} | {c.tally_item_name} ({c.unit})" for c in catalog_preview]
+    media_storage = storage or get_media_storage()
+
+    try:
+        extraction = await _extract_from_event(
+            event=event,
+            conversation_state=conv.state,
+            catalog_context=catalog_context,
+            stt_provider=stt_provider,
+            extraction_provider=extraction_provider,
+            storage=media_storage,
+        )
+    except (AIProviderError, FileNotFoundError, ValueError) as exc:
+        logger.warning(
+            "Layer 2 AI processing failed",
+            extra={"extra_data": {"event_id": str(event.id), "error": str(exc)}},
+        )
+        event.processing_status = "ai_failed"
+        event.error_message = str(exc)
+        await db.commit()
+        raise
+
+    outcome = await _apply_state_transition(
+        db=db,
+        tenant=tenant,
+        customer=customer,
+        conv=conv,
+        event=event,
+        extraction=extraction,
+        embedding_provider=embedding_provider,
+    )
+
+    event.processing_status = "processed"
+    event.error_message = None
+    await db.commit()
+
+    await _send_reply_if_configured(tenant, customer.whatsapp_phone, outcome.reply_text, wa_client)
+    return outcome
+
+
+async def _extract_from_event(
+    *,
+    event: WebhookEvent,
+    conversation_state: str,
+    catalog_context: list[str],
+    stt_provider: STTProvider,
+    extraction_provider: OrderExtractionProvider,
+    storage: MediaStorage,
+) -> AIExtractionResult:
+    if event.message_type == "text":
+        text = (event.text_body or "").strip()
+        return await extraction_provider.extract_from_text(
+            text,
+            catalog_context=catalog_context,
+            conversation_state=conversation_state,
+        )
+
+    if event.message_type == "audio":
+        if not event.media_object_key:
+            raise AIProviderError("Audio event missing downloaded media_object_key")
+        audio_bytes = await storage.get_bytes(event.media_object_key)
+        transcript = await stt_provider.transcribe_audio(
+            audio_bytes, mime_type=event.media_mime_type or "audio/ogg"
+        )
+        return await extraction_provider.extract_from_text(
+            transcript,
+            catalog_context=catalog_context,
+            conversation_state=conversation_state,
+        )
+
+    if event.message_type in {"image", "document"}:
+        if not event.media_object_key:
+            raise AIProviderError("Image/document event missing downloaded media_object_key")
+        img_bytes = await storage.get_bytes(event.media_object_key)
+        return await extraction_provider.extract_from_image(
+            img_bytes,
+            mime_type=event.media_mime_type or "image/jpeg",
+            caption=event.text_body,
+            catalog_context=catalog_context,
+        )
+
+    raise AIProviderError(f"Unsupported message type: {event.message_type}")
+
+
+async def _apply_state_transition(
+    *,
+    db: AsyncSession,
+    tenant: Tenant,
+    customer: Customer,
+    conv: Conversation,
+    event: WebhookEvent,
+    extraction: AIExtractionResult,
+    embedding_provider: EmbeddingProvider | None,
+) -> OrchestrationOutcome:
+    if extraction.intent == CustomerIntent.CANCEL_ORDER:
+        conv.state = ConversationState.IDLE.value
+        conv.draft_payload = {}
+        return OrchestrationOutcome(
+            reply_text="Your draft order has been cancelled. Send a new list anytime.",
+            conversation_state=conv.state,
+        )
+
+    if extraction.intent == CustomerIntent.POLICY_INQUIRY:
+        query_vec = (
+            await embedding_provider.embed_text(extraction.query_text or event.text_body or "")
+            if embedding_provider is not None
+            else None
+        )
+        policies = await search_store_policies(
+            db, tenant_id=tenant.id, query_embedding=query_vec, limit=2
+        )
+        if not policies:
+            return OrchestrationOutcome(
+                reply_text="I don't have a verified policy on file for that. Escalating to staff.",
+                conversation_state=conv.state,
+                escalated=True,
+            )
+        policy_text = "\n\n".join(f"{p.title}: {p.content}" for p in policies)
+        return OrchestrationOutcome(reply_text=policy_text, conversation_state=conv.state)
+
+    if extraction.intent == CustomerIntent.PRICE_INQUIRY:
+        priced = await price_draft_items(
+            db,
+            tenant_id=tenant.id,
+            extracted_items=extraction.items,
+            embedding_provider=embedding_provider,
+        )
+        if not priced.priced_items:
+            return OrchestrationOutcome(
+                reply_text=(
+                    "I could not find verified catalog pricing for the requested item(s). "
+                    "Our sales team will assist you shortly."
+                ),
+                conversation_state=conv.state,
+                escalated=True,
+            )
+        lines = [
+            f"- {p.item_name} ({p.sku}): Rs.{p.unit_price} / {p.unit} (+ GST as applicable)"
+            for p in priced.priced_items
+        ]
+        if priced.unmapped_items:
+            lines.append(
+                f"Unverified items (staff will confirm): {', '.join(priced.unmapped_items)}"
+            )
+        return OrchestrationOutcome(reply_text="\n".join(lines), conversation_state=conv.state)
+
+    if (
+        extraction.intent == CustomerIntent.CONFIRM_ORDER
+        and conv.state == ConversationState.AWAITING_CONFIRMATION.value
+        and conv.draft_payload.get("items")
+    ):
+        draft_items = [
+            ExtractedLineItem(
+                raw_item_name=i["sku"],
+                quantity=Decimal(str(i["quantity"])),
+                unit=i.get("unit"),
+            )
+            for i in conv.draft_payload["items"]
+        ]
+        # Re-price live against catalog_items so prices are always verified at confirmation time
+        priced = await price_draft_items(
+            db,
+            tenant_id=tenant.id,
+            extracted_items=draft_items,
+            embedding_provider=embedding_provider,
+        )
+        if priced.unmapped_items or not priced.priced_items:
+            conv.state = ConversationState.ESCALATED.value
+            return OrchestrationOutcome(
+                reply_text=(
+                    "One or more items in your draft are no longer active in our catalog. "
+                    "Please re-submit your order or contact our team."
+                ),
+                conversation_state=conv.state,
+                escalated=True,
+            )
+
+        media_urls = [event.media_object_key] if event.media_object_key else []
+        finalized = await finalize_confirmed_order(
+            db,
+            tenant=tenant,
+            customer=customer,
+            priced_draft=priced,
+            raw_input_media_urls=media_urls,
+        )
+        conv.state = ConversationState.IDLE.value
+        conv.draft_payload = {}
+
+        if finalized.requires_credit_approval:
+            reply = (
+                f"Order {finalized.order.order_reference} (Rs.{finalized.order.total_amount} "
+                "+ GST as applicable) has been received and is awaiting credit approval. "
+                "We will notify you once approved."
+            )
+        else:
+            reply = (
+                f"Order {finalized.order.order_reference} (Rs.{finalized.order.total_amount} "
+                "+ GST as applicable) is confirmed and queued for dispatch."
+            )
+        return OrchestrationOutcome(
+            reply_text=reply,
+            conversation_state=conv.state,
+            order_reference=finalized.order.order_reference,
+            requires_credit_approval=finalized.requires_credit_approval,
+        )
+
+    if extraction.intent == CustomerIntent.PLACE_ORDER and extraction.items:
+        if extraction.confidence < 0.5:
+            return OrchestrationOutcome(
+                reply_text=(
+                    extraction.clarification_needed
+                    or "Your message/image was slightly unclear. Please resend clearly."
+                ),
+                conversation_state=conv.state,
+                escalated=True,
+            )
+
+        priced = await price_draft_items(
+            db,
+            tenant_id=tenant.id,
+            extracted_items=extraction.items,
+            embedding_provider=embedding_provider,
+        )
+        if priced.unmapped_items:
+            # BR-01: Never invent prices or drop unmapped items silently
+            missing_str = ", ".join(priced.unmapped_items)
+            return OrchestrationOutcome(
+                reply_text=(
+                    f"I could not match these item(s) in our verified catalog: {missing_str}. "
+                    "Please clarify the exact product name(s), or our sales team will help."
+                ),
+                conversation_state=conv.state,
+                escalated=True,
+            )
+
+        conv.draft_payload = {
+            "items": [
+                {
+                    "sku": p.sku,
+                    "quantity": str(p.quantity),
+                    "unit": p.unit,
+                }
+                for p in priced.priced_items
+            ]
+        }
+        conv.state = ConversationState.AWAITING_CONFIRMATION.value
+        return OrchestrationOutcome(
+            reply_text=_format_confirmation_summary(priced),
+            conversation_state=conv.state,
+        )
+
+    return OrchestrationOutcome(
+        reply_text=(
+            extraction.clarification_needed
+            or "Please send your item list (text, voice note, or photo) to place an order."
+        ),
+        conversation_state=conv.state,
+    )
+
+
+async def _send_reply_if_configured(
+    tenant: Tenant,
+    to_phone: str | None,
+    reply_text: str,
+    wa_client: MetaWhatsAppClient | None,
+) -> None:
+    if wa_client is None or not to_phone:
+        return
+    if not tenant.wa_phone_number_id or not tenant.wa_access_token_enc:
+        return
+    try:
+        token = decrypt_secret(tenant.wa_access_token_enc)
+        await wa_client.send_text_message(
+            phone_number_id=tenant.wa_phone_number_id,
+            access_token=token,
+            to_phone=to_phone,
+            body=reply_text,
+        )
+    except (WhatsAppAPIError, ValueError) as exc:
+        logger.warning(
+            "Failed to dispatch WhatsApp reply",
+            extra={"extra_data": {"tenant_id": str(tenant.id), "error": str(exc)}},
+        )

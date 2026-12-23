@@ -48,6 +48,18 @@ class Settings(BaseSettings):
     media_storage_backend: str = "local"
     media_local_dir: str = "./storage/media"
 
+    # Layer 2 AI Providers (all configurable; keys from env, never hardcoded)
+    sarvam_api_base_url: str = "https://api.sarvam.ai"
+    sarvam_api_key: str | None = None
+    sarvam_stt_model: str = "saaras:v4"
+    sarvam_stt_mode: str = "codemix"
+
+    gemini_api_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_api_key: str | None = None
+    gemini_llm_model: str = "gemini-2.5-flash"
+    gemini_embedding_model: str = "gemini-embedding-001"
+    ai_http_timeout_seconds: float = 30.0
+
 
 @lru_cache
 def get_settings() -> Settings:
