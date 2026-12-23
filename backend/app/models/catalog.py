@@ -34,6 +34,10 @@ class Customer(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
         nullable=True,
     )
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Customer replied STOP: no proactive WhatsApp messages (order updates, templates).
+    wa_opted_out_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class CatalogItem(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):

@@ -89,6 +89,9 @@ class Settings(BaseSettings):
     # Media / push / list limits
     media_max_download_bytes: int = 25 * 1024 * 1024
     expo_push_url: str = "https://exp.host/--/api/v2/push/send"
+    # Error tracking (Sentry). Empty = off.
+    sentry_dsn: str | None = None
+    sentry_traces_sample_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     push_enabled: bool = True
     max_device_tokens_per_user: int = 10
 

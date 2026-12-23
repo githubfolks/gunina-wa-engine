@@ -10,6 +10,7 @@ class CustomerIntent(StrEnum):
     CANCEL_ORDER = "cancel_order"
     PRICE_INQUIRY = "price_inquiry"
     POLICY_INQUIRY = "policy_inquiry"
+    ORDER_STATUS = "order_status"
     UNCLEAR = "unclear"
 
 

@@ -94,6 +94,7 @@ EXTRACTION_RESPONSE_SCHEMA: dict[str, Any] = {
                 "cancel_order",
                 "price_inquiry",
                 "policy_inquiry",
+                "order_status",
                 "unclear",
             ],
         },
@@ -264,7 +265,9 @@ class GeminiExtractionAdapter:
             "Extract the customer's intent and requested items with exact quantities. "
             "Never invent prices, discounts, or SKUs not present in the catalog context. "
             "If the customer says 'yes', 'confirm', 'haan', 'ok confirm' while conversation_state "
-            "is awaiting_confirmation, return intent='confirm_order'.\n"
+            "is awaiting_confirmation, return intent='confirm_order'. "
+            "If the customer asks where their order is, when it will arrive, or about the "
+            "status of an order they already placed, return intent='order_status'.\n"
             f"conversation_state: {conversation_state}\n"
             f"catalog_context:\n{catalog_block}\n"
             f"customer_message: {text}"

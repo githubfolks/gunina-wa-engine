@@ -443,6 +443,35 @@ async def fetch_queued_outbound_orders(
     return results
 
 
+async def _ack_cancelled_order(
+    db: AsyncSession, *, agent: SyncAgent, order: Order, payload: OutboundOrderAckRequest
+) -> Order:
+    """Staff cancelled the order while the agent was writing it to Tally. Record the Sales
+    Order so staff know to cancel it in Tally; never reject the ack (the agent would retry)."""
+    if payload.status != "synced" or not payload.tally_voucher_id:
+        return order  # nothing was created in Tally
+    voucher_id = payload.tally_voucher_id.strip()
+    if order.erp_sync_status == ErpSyncStatus.SYNCED.value and order.tally_voucher_id == voucher_id:
+        return order  # replay
+    order.erp_sync_status = ErpSyncStatus.SYNCED.value
+    order.tally_voucher_id = voucher_id
+    order.tally_cancel_required = True
+    db.add(
+        AuditLog(
+            tenant_id=agent.tenant_id,
+            actor_type="sync_agent",
+            actor_id=str(agent.id),
+            action="order.tally_writeback_after_cancel",
+            entity_type="order",
+            entity_id=str(order.id),
+            after_state={"tally_voucher_id": voucher_id, "tally_cancel_required": True},
+        )
+    )
+    await db.commit()
+    await db.refresh(order)
+    return order
+
+
 async def ack_outbound_order(
     db: AsyncSession,
     *,
@@ -458,6 +487,9 @@ async def ack_outbound_order(
     order = (await db.execute(stmt)).scalar_one_or_none()
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+
+    if order.status == OrderStatus.CANCELLED.value and order.cancelled_at is not None:
+        return await _ack_cancelled_order(db, agent=agent, order=order, payload=payload)
 
     if order.status in WRITEBACK_BLOCKED_STATUSES:
         raise HTTPException(

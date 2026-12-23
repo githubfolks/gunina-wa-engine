@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel
 from sqlalchemy import String, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -130,6 +131,31 @@ async def list_customers(
     )
     customers = (await db.execute(stmt)).scalars().all()
     return [CustomerLedgerRead.model_validate(c) for c in customers]
+
+
+class SalesRepOption(BaseModel):
+    id: uuid.UUID
+    full_name: str
+
+
+@router.get("/sales-reps", response_model=list[SalesRepOption])
+async def list_sales_reps(
+    current_user: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+) -> list[SalesRepOption]:
+    """Active sales reps a customer can be assigned to (admins and managers)."""
+    reps = (
+        await db.execute(
+            select(User.id, User.full_name)
+            .where(
+                User.tenant_id == current_user.tenant_id,
+                User.role == UserRole.SALES_REP.value,
+                User.is_active.is_(True),
+            )
+            .order_by(User.full_name)
+        )
+    ).all()
+    return [SalesRepOption(id=r.id, full_name=r.full_name) for r in reps]
 
 
 @router.put("/customers/{customer_id}/sales-rep", response_model=CustomerLedgerRead)

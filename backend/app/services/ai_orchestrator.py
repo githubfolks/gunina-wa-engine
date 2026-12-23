@@ -18,8 +18,9 @@ from app.integrations.ai_providers import (
     STTProvider,
 )
 from app.integrations.whatsapp_client import MetaWhatsAppClient, WhatsAppAPIError
+from app.models.audit import AuditLog
 from app.models.catalog import Customer
-from app.models.order import Conversation, ConversationState, WebhookEvent
+from app.models.order import Conversation, ConversationState, Order, OrderStatus, WebhookEvent
 from app.models.tenant import Tenant
 from app.schemas.ai import AIExtractionResult, CustomerIntent, ExtractedLineItem
 from app.services.escalation_service import open_escalation_task
@@ -67,6 +68,69 @@ DRAFT_EXPIRED_REPLY = (
     "Please send your item list again."
 )
 PRICE_CHANGED_PREFIX = "Prices have changed since your last summary. Updated order:"
+
+# WhatsApp opt-out keywords (exact message, case-insensitive). Opted-out customers still get
+# replies when they write to us, but no proactive order updates or templates.
+OPT_OUT_KEYWORDS = frozenset({"stop", "unsubscribe", "stop all", "opt out", "optout"})
+OPT_IN_KEYWORDS = frozenset({"start", "subscribe", "unstop", "opt in", "optin"})
+OPT_OUT_REPLY = (
+    "You will no longer receive order update messages from us. You can still message us to "
+    "order anytime. Reply START to turn updates back on."
+)
+OPT_IN_REPLY = "Order update messages are turned back on. Reply STOP to turn them off."
+
+ORDER_STATUS_LABELS = {
+    OrderStatus.PENDING_APPROVAL.value: "awaiting credit approval",
+    OrderStatus.CONFIRMED.value: "confirmed, being prepared",
+    OrderStatus.SYNCED_TO_TALLY.value: "confirmed, being prepared",
+    OrderStatus.PACKED.value: "packed, ready to dispatch",
+    OrderStatus.DISPATCHED.value: "dispatched, on the way",
+    OrderStatus.DELIVERED.value: "delivered",
+    OrderStatus.REJECTED.value: "not approved",
+    OrderStatus.CANCELLED.value: "cancelled",
+}
+ORDER_STATUS_LOOKBACK = timedelta(days=30)
+NO_RECENT_ORDERS_REPLY = (
+    "I couldn't find any orders from your number in the last 30 days. "
+    "Send your item list anytime to place a new order."
+)
+
+
+def _opt_keyword(event: WebhookEvent) -> str | None:
+    """Return "out" / "in" when the whole message is an opt-out / opt-in keyword."""
+    if event.message_type != "text" or not event.text_body:
+        return None
+    text = " ".join(event.text_body.strip().lower().split()).strip(".!")
+    if text in OPT_OUT_KEYWORDS:
+        return "out"
+    if text in OPT_IN_KEYWORDS:
+        return "in"
+    return None
+
+
+async def _order_status_reply(db: AsyncSession, *, tenant_id: uuid.UUID, customer: Customer) -> str:
+    orders = (
+        await db.execute(
+            select(Order)
+            .where(
+                Order.tenant_id == tenant_id,
+                Order.customer_id == customer.id,
+                Order.status != OrderStatus.DRAFT.value,
+                Order.created_at >= datetime.now(UTC) - ORDER_STATUS_LOOKBACK,
+            )
+            .order_by(Order.created_at.desc(), Order.id.desc())
+            .limit(3)
+        )
+    ).scalars().all()
+    if not orders:
+        return NO_RECENT_ORDERS_REPLY
+    lines = ["Your recent orders:"]
+    for o in orders:
+        label = ORDER_STATUS_LABELS.get(o.status, o.status.replace("_", " "))
+        lines.append(
+            f"- {o.order_reference} ({o.created_at:%d %b}, Rs.{o.total_amount}): {label}"
+        )
+    return "\n".join(lines)
 
 
 def _draft_payload(priced: PricedDraftResult) -> dict[str, object]:
@@ -234,6 +298,33 @@ async def process_ready_webhook_event(
 
     conv = await _get_or_create_conversation(db, tenant_id=tenant.id, customer=customer)
     conv.last_customer_msg_at = datetime.now(UTC)
+
+    opt = _opt_keyword(event)
+    if opt is not None:
+        before = customer.wa_opted_out_at
+        customer.wa_opted_out_at = (before or datetime.now(UTC)) if opt == "out" else None
+        if (before is None) != (customer.wa_opted_out_at is None):
+            db.add(
+                AuditLog(
+                    tenant_id=tenant.id,
+                    actor_type="customer_whatsapp",
+                    actor_id=str(customer.id),
+                    action=f"customer.whatsapp_opted_{opt}",
+                    entity_type="customer",
+                    entity_id=str(customer.id),
+                )
+            )
+        outcome = OrchestrationOutcome(
+            reply_text=OPT_OUT_REPLY if opt == "out" else OPT_IN_REPLY,
+            conversation_state=conv.state,
+        )
+        event.processing_status = "processed"
+        event.error_message = None
+        await db.commit()
+        await _send_reply_if_configured(
+            tenant, customer.whatsapp_phone, outcome.reply_text, wa_client
+        )
+        return outcome
 
     catalog_preview = await search_catalog_items(db, tenant_id=tenant.id, limit=25)
     catalog_context = [f"{c.sku} | {c.tally_item_name} ({c.unit})" for c in catalog_preview]
@@ -513,6 +604,12 @@ async def _apply_state_transition(
         conv.draft_payload = {}
         return OrchestrationOutcome(
             reply_text="Your draft order has been cancelled. Send a new list anytime.",
+            conversation_state=conv.state,
+        )
+
+    if extraction.intent == CustomerIntent.ORDER_STATUS:
+        return OrchestrationOutcome(
+            reply_text=await _order_status_reply(db, tenant_id=tenant.id, customer=customer),
             conversation_state=conv.state,
         )
 
