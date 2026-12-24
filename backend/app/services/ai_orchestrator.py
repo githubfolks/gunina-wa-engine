@@ -1,10 +1,10 @@
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,7 @@ from app.models.catalog import CatalogItem, Customer
 from app.models.order import (
     Conversation,
     ConversationState,
+    Invoice,
     Order,
     OrderItem,
     OrderStatus,
@@ -45,6 +46,7 @@ from app.services.notification_service import (
 )
 from app.services.order_engine import (
     PricedDraftResult,
+    calculate_effective_exposure,
     finalize_confirmed_order,
     price_draft_items,
 )
@@ -80,6 +82,8 @@ class OrchestrationOutcome:
     buttons: list[tuple[str, str]] = field(default_factory=list)
     # Send the reply with the main menu (a WhatsApp list) attached.
     show_menu: bool = False
+    # A stored file sent after the reply: (media object key, filename, caption).
+    document: tuple[str, str, str] | None = None
 
 
 CONFIRM_PROMPT = t("confirm_prompt", "en")
@@ -94,10 +98,13 @@ INTERACTIVE_BODY_LIMIT = 1024
 MENU_ORDER, MENU_REORDER, MENU_STATUS, MENU_STAFF, MENU_LANGUAGE = (
     "menu:order", "menu:reorder", "menu:status", "menu:staff", "menu:language",
 )
+MENU_BALANCE, MENU_BILLS = "menu:balance", "menu:bills"
 _MENU_KEYS = [
     (MENU_ORDER, "menu_order"),
     (MENU_REORDER, "menu_reorder"),
     (MENU_STATUS, "menu_status"),
+    (MENU_BALANCE, "menu_balance"),
+    (MENU_BILLS, "menu_bills"),
     (MENU_STAFF, "menu_staff"),
     (MENU_LANGUAGE, "menu_language"),
 ]
@@ -149,6 +156,9 @@ ORDER_STATUS_KEYS = {
     OrderStatus.CANCELLED.value: "status_cancelled",
 }
 ORDER_STATUS_LOOKBACK = timedelta(days=30)
+RECENT_BILLS_SHOWN = 5
+# Customers are in India; IST has no daylight saving, so a fixed offset is exact.
+IST = timezone(timedelta(hours=5, minutes=30))
 NO_RECENT_ORDERS_REPLY = t("no_recent_orders", "en")
 
 
@@ -496,6 +506,11 @@ async def process_ready_webhook_event(
     await _send_outcome(
         tenant, customer.whatsapp_phone, outcome, wa_client, customer_language(customer)
     )
+    if outcome.document is not None:
+        await _send_document(
+            tenant, customer.whatsapp_phone, outcome.document, wa_client,
+            storage or get_media_storage(),
+        )
     await _notify_staff_of_new_order(db, push_provider, tenant_id=tenant.id, outcome=outcome)
     if outcome.escalation_task_id is not None:
         await notify_escalation(
@@ -744,6 +759,14 @@ async def _apply_state_transition(
         return OrchestrationOutcome(
             reply_text=await _order_status_reply(db, tenant_id=tenant.id, customer=customer),
             conversation_state=conv.state,
+        )
+
+    if extraction.intent == CustomerIntent.BALANCE_INQUIRY:
+        return await _balance_reply(db, tenant=tenant, customer=customer, conv=conv)
+
+    if extraction.intent == CustomerIntent.INVOICE_REQUEST:
+        return await _bills_reply(
+            db, tenant=tenant, customer=customer, conv=conv, bill_number=extraction.query_text
         )
 
     if extraction.intent == CustomerIntent.POLICY_INQUIRY:
@@ -1018,6 +1041,10 @@ async def _handle_reply_tap(
             reply_text=await _order_status_reply(db, tenant_id=tenant.id, customer=customer),
             conversation_state=conv.state,
         )
+    if reply_id == MENU_BALANCE:
+        return await _balance_reply(db, tenant=tenant, customer=customer, conv=conv)
+    if reply_id == MENU_BILLS:
+        return await _bills_reply(db, tenant=tenant, customer=customer, conv=conv)
     if reply_id == MENU_STAFF:
         return OrchestrationOutcome(
             reply_text=t("staff", lang), conversation_state=conv.state, escalated=True
@@ -1298,3 +1325,138 @@ async def _modify_draft(
     if not_in_order:
         prefix += "\n" + t("not_in_order", lang, items=", ".join(not_in_order))
     return _summary_outcome(conv, priced, lang, prefix=prefix)
+
+
+async def _balance_reply(
+    db: AsyncSession, *, tenant: Tenant, customer: Customer, conv: Conversation
+) -> OrchestrationOutcome:
+    """Outstanding from the last Tally sync, plus orders placed since that Tally hasn't billed
+    (the same figure the credit check uses), with the time of the Tally snapshot."""
+    lang = customer_language(customer)
+    if customer.last_synced_at is None:
+        return OrchestrationOutcome(
+            reply_text=t("balance_unavailable", lang),
+            conversation_state=conv.state,
+            escalated=True,
+        )
+    balance = Decimal(customer.ledger_balance)
+    exposure = await calculate_effective_exposure(db, tenant_id=tenant.id, customer=customer)
+    unbilled = exposure - balance
+    lines = [
+        t("balance_due", lang, amount=balance) if balance > 0 else t("balance_none", lang)
+    ]
+    if unbilled > 0:
+        lines.append(t("balance_unbilled", lang, amount=unbilled))
+    when = customer.last_synced_at.astimezone(IST).strftime("%d %b %Y, %I:%M %p")
+    lines.append(t("balance_as_of", lang, when=when))
+    return OrchestrationOutcome(reply_text="\n".join(lines), conversation_state=conv.state)
+
+
+def _bill_filename(number: str) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in number).strip("-")
+    return f"Bill-{safe or 'copy'}.pdf"
+
+
+async def _bills_reply(
+    db: AsyncSession,
+    *,
+    tenant: Tenant,
+    customer: Customer,
+    conv: Conversation,
+    bill_number: str | None = None,
+) -> OrchestrationOutcome:
+    """The customer's recent bills; the PDF of the asked-for bill (else the latest) is sent
+    after the list when one has been uploaded. Only this customer's bills are ever shown."""
+    lang = customer_language(customer)
+    mine = (Invoice.tenant_id == tenant.id, Invoice.customer_id == customer.id)
+    recent = list(
+        (
+            await db.execute(
+                select(Invoice)
+                .where(*mine)
+                .order_by(Invoice.invoice_date.desc(), Invoice.created_at.desc())
+                .limit(RECENT_BILLS_SHOWN)
+            )
+        ).scalars()
+    )
+    if not recent:
+        return OrchestrationOutcome(reply_text=t("bills_none", lang), conversation_state=conv.state)
+
+    lines: list[str] = []
+    wanted: Invoice | None = recent[0]
+    asked = (bill_number or "").strip()
+    if asked:
+        wanted = (
+            await db.execute(
+                select(Invoice)
+                .where(*mine, func.lower(Invoice.tally_voucher_no) == asked.lower())
+                .order_by(Invoice.invoice_date.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if wanted is None:
+            lines.append(t("bill_not_found", lang, number=asked))
+    lines.append(t("bills_header", lang))
+    for inv in recent:
+        lines.append(
+            t("bill_line", lang, number=inv.tally_voucher_no,
+              date=f"{inv.invoice_date:%d %b %Y}", amount=inv.amount)
+        )
+    if wanted is not None and wanted not in recent:
+        lines.append(
+            t("bill_line", lang, number=wanted.tally_voucher_no,
+              date=f"{wanted.invoice_date:%d %b %Y}", amount=wanted.amount)
+        )
+
+    document = None
+    if wanted is not None and wanted.pdf_object_key:
+        lines.append(t("bill_pdf_attached", lang, number=wanted.tally_voucher_no))
+        document = (
+            wanted.pdf_object_key,
+            _bill_filename(wanted.tally_voucher_no),
+            t("bill_caption", lang, number=wanted.tally_voucher_no),
+        )
+    else:
+        lines.append(t("bill_pdf_missing", lang))
+    return OrchestrationOutcome(
+        reply_text="\n".join(lines), conversation_state=conv.state, document=document
+    )
+
+
+async def _send_document(
+    tenant: Tenant,
+    to_phone: str | None,
+    document: tuple[str, str, str],
+    wa_client: MetaWhatsAppClient | None,
+    storage: MediaStorage,
+) -> None:
+    """Upload a stored file to Meta and send it. Failures are logged, never raised: the
+    customer already has the text reply."""
+    if wa_client is None or not to_phone:
+        return
+    if not tenant.wa_phone_number_id or not tenant.wa_access_token_enc:
+        return
+    object_key, filename, caption = document
+    try:
+        data = await storage.get_bytes(object_key)
+        token = decrypt_secret(tenant.wa_access_token_enc)
+        media_id = await wa_client.upload_media(
+            phone_number_id=tenant.wa_phone_number_id,
+            access_token=token,
+            data=data,
+            mime_type="application/pdf",
+            filename=filename,
+        )
+        await wa_client.send_document(
+            phone_number_id=tenant.wa_phone_number_id,
+            access_token=token,
+            to_phone=to_phone,
+            media_id=media_id,
+            filename=filename,
+            caption=caption,
+        )
+    except (WhatsAppAPIError, ValueError, OSError) as exc:
+        logger.warning(
+            "Failed to send WhatsApp document",
+            extra={"extra_data": {"tenant_id": str(tenant.id), "error": str(exc)}},
+        )

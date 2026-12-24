@@ -51,6 +51,10 @@ work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
       remembered; the customer switches with "Hindi" / "English" or the menu's Language row,
       and staff can fix it on the console's Customers page. A choice is never overridden by
       detection.
+- [x] **Balance and bills on WhatsApp.** "Kitna baaki hai" / the menu's My balance shows the
+      Tally outstanding, orders not billed yet and when Tally was last read. "Last bill bhejo"
+      / My bills lists the 5 latest bills (or the one asked for by number) and sends its PDF
+      when one has been uploaded. Most bills have no PDF until the P2 invoice PDF item is done.
 - [ ] **Check edits with real Gemini output** in the pilot: whether Hinglish edits come back
       as `modify_order` rather than a new list (the prompt asks for it; tests use a stub).
 - [x] **WhatsApp opt-out.** STOP / UNSUBSCRIBE opts out of order updates (START opts back in);

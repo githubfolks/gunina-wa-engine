@@ -49,8 +49,12 @@ class FakeMetaAPI:
 
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
+        self.uploads: list[bytes] = []  # raw multipart bodies of media uploads
 
     def handler(self, req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/media"):
+            self.uploads.append(req.read())
+            return httpx.Response(200, json={"id": f"media.{len(self.uploads)}"})
         if req.method == "POST" and req.url.path.endswith("/messages"):
             self.sent.append(json.loads(req.content))
             return httpx.Response(200, json={"messages": [{"id": f"wamid.OUT{len(self.sent)}"}]})

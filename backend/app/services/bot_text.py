@@ -299,6 +299,60 @@ TEXT: dict[str, dict[str, str]] = {
         "en": "Not in your order, so nothing removed: {items}",
         "hi": "Yeh aapke order mein nahi tha, kuch nahi hataya: {items}",
     },
+    # ---- balance and bills
+    "menu_balance": {"en": "My balance", "hi": "Mera baaki"},
+    "menu_balance_desc": {
+        "en": "How much is outstanding on your account",
+        "hi": "Aapke account par kitna baaki hai",
+    },
+    "menu_bills": {"en": "My bills", "hi": "Mere bill"},
+    "menu_bills_desc": {
+        "en": "Your recent bills, with a PDF where we have one",
+        "hi": "Aapke haal ke bill, PDF ke saath jahan uplabdh ho",
+    },
+    "balance_due": {
+        "en": "Outstanding as per our books: Rs.{amount}",
+        "hi": "Hamare hisaab se aapka baaki: Rs.{amount}",
+    },
+    "balance_none": {
+        "en": "You have no outstanding balance with us.",
+        "hi": "Aapka koi baaki nahi hai.",
+    },
+    "balance_unbilled": {
+        "en": "Orders placed but not billed yet: Rs.{amount} (+ GST as applicable)",
+        "hi": "Order diye gaye, abhi bill nahi bana: Rs.{amount} (+ GST lagu hoga)",
+    },
+    "balance_as_of": {
+        "en": "(As per Tally on {when}. Payments made after that may not show yet.)",
+        "hi": "({when} ke Tally record ke hisaab se. Uske baad ki payment shayad abhi na "
+        "dikhe.)",
+    },
+    "balance_unavailable": {
+        "en": "Your balance isn't available here yet. Our team will share it with you.",
+        "hi": "Aapka baaki abhi yahan uplabdh nahi hai. Hamari team aapko bata degi.",
+    },
+    "bills_none": {
+        "en": "We don't have any bills for your account yet.",
+        "hi": "Aapke account ka abhi koi bill nahi hai.",
+    },
+    "bills_header": {"en": "Your recent bills:", "hi": "Aapke haal ke bill:"},
+    "bill_line": {
+        "en": "- Bill {number} ({date}): Rs.{amount}",
+        "hi": "- Bill {number} ({date}): Rs.{amount}",
+    },
+    "bill_not_found": {
+        "en": "I couldn't find bill {number}.",
+        "hi": "Bill {number} nahi mila.",
+    },
+    "bill_pdf_attached": {
+        "en": "The PDF of bill {number} is attached below.",
+        "hi": "Bill {number} ki PDF neeche bheji gayi hai.",
+    },
+    "bill_pdf_missing": {
+        "en": "Ask our team if you need a PDF copy.",
+        "hi": "PDF copy chahiye to hamari team se kahein.",
+    },
+    "bill_caption": {"en": "Bill {number}", "hi": "Bill {number}"},
     # ---- staff actions (approvals, rejections, cancellations)
     "update_approved": {
         "en": "Good news: your order {ref} (Rs.{total} + GST as applicable) has been "

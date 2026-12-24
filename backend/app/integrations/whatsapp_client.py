@@ -187,6 +187,67 @@ class MetaWhatsAppClient:
         )
         return resp.json()
 
+    async def upload_media(
+        self,
+        *,
+        phone_number_id: str,
+        access_token: str,
+        data: bytes,
+        mime_type: str,
+        filename: str,
+    ) -> str:
+        """Upload a file to Meta and return its media id (valid for 30 days)."""
+        url = self._url(f"{phone_number_id}/media")
+        headers = {"Authorization": f"Bearer {access_token}"}
+        files = {"file": (filename, data, mime_type)}
+        form = {"messaging_product": "whatsapp", "type": mime_type}
+        try:
+            if self._external_client is not None:
+                resp = await self._external_client.post(
+                    url, headers=headers, data=form, files=files, timeout=self.timeout_seconds
+                )
+            else:
+                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                    resp = await client.post(url, headers=headers, data=form, files=files)
+        except httpx.HTTPError as exc:
+            raise WhatsAppAPIError(f"Meta Cloud API unreachable: {exc!r}", transient=True) from exc
+        if resp.status_code >= 400:
+            raise WhatsAppAPIError(
+                f"Meta Cloud API error ({resp.status_code})", status_code=resp.status_code
+            )
+        media_id = resp.json().get("id")
+        if not media_id:
+            raise WhatsAppAPIError("Meta media upload response missing id")
+        return str(media_id)
+
+    async def send_document(
+        self,
+        *,
+        phone_number_id: str,
+        access_token: str,
+        to_phone: str,
+        media_id: str,
+        filename: str,
+        caption: str | None = None,
+    ) -> dict[str, Any]:
+        document: dict[str, Any] = {"id": media_id, "filename": filename}
+        if caption:
+            document["caption"] = caption
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to_phone,
+            "type": "document",
+            "document": document,
+        }
+        resp = await self._request(
+            "POST",
+            self._url(f"{phone_number_id}/messages"),
+            access_token=access_token,
+            json_body=payload,
+        )
+        return resp.json()
+
     async def send_template_message(
         self,
         *,

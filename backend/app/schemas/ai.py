@@ -12,6 +12,8 @@ class CustomerIntent(StrEnum):
     POLICY_INQUIRY = "policy_inquiry"
     ORDER_STATUS = "order_status"
     MODIFY_ORDER = "modify_order"
+    BALANCE_INQUIRY = "balance_inquiry"
+    INVOICE_REQUEST = "invoice_request"
     UNCLEAR = "unclear"
 
 

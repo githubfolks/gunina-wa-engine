@@ -97,6 +97,8 @@ EXTRACTION_RESPONSE_SCHEMA: dict[str, Any] = {
                 "policy_inquiry",
                 "order_status",
                 "modify_order",
+                "balance_inquiry",
+                "invoice_request",
                 "unclear",
             ],
         },
@@ -285,6 +287,11 @@ class GeminiExtractionAdapter:
             "is awaiting_confirmation, return intent='confirm_order'. "
             "If the customer asks where their order is, when it will arrive, or about the "
             "status of an order they already placed, return intent='order_status'. "
+            "If the customer asks how much they owe, their outstanding, dues or ledger balance "
+            "(e.g. 'kitna baaki hai', 'mera hisaab'), return intent='balance_inquiry'. "
+            "If the customer asks for a bill or invoice (e.g. 'last bill bhejo', 'invoice "
+            "chahiye'), return intent='invoice_request' and put a bill number they mention in "
+            "query_text. "
             "Set language to 'hi' if the customer writes or speaks Hindi or Hinglish (Hindi in "
             "Devanagari or in English letters), 'en' for English, or 'unknown' if the message "
             "is only item names and numbers or a short word like ok, yes or confirm. "
