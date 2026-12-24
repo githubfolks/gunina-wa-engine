@@ -14,34 +14,32 @@ import { useAuth } from "../context/AuthContext";
 import type { TaskItem } from "../types/api";
 
 export const TasksScreen: React.FC = () => {
-  const { accessToken, user, primaryColor } = useAuth();
+  const { withAuth, user, primaryColor } = useAuth();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const loadTasks = useCallback(async () => {
-    if (!accessToken) return;
     setError(null);
     try {
-      const data = await apiClient.listTasks(accessToken, { status: "open" });
+      const data = await withAuth((token) => apiClient.listTasks(token, { status: "open" }));
       setTasks(data.filter((t) => t.task_type !== "credit_approval"));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load operational tasks");
     } finally {
       setLoading(false);
     }
-  }, [accessToken]);
+  }, [withAuth]);
 
   useEffect(() => {
     void loadTasks();
   }, [loadTasks]);
 
   const markComplete = async (taskId: string) => {
-    if (!accessToken) return;
     setError(null);
     const nextOrderStatus = user?.role === "delivery_rider" ? "delivered" : "dispatched";
     try {
-      await apiClient.completeOperationalTask(accessToken, taskId, nextOrderStatus);
+      await withAuth((token) => apiClient.completeOperationalTask(token, taskId, nextOrderStatus));
       await loadTasks();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update task");

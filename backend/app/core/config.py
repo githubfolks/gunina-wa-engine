@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     # Country code prefixed to 10-digit local numbers (Tally ledgers rarely store it)
     default_phone_country_code: str = Field(default="91", pattern=r"^\d{1,3}$")
 
+    # Policy answers are only sent when the best match is at least this close (cosine
+    # distance, 0 = identical). Tune per embedding model; looser risks off-topic answers.
+    policy_max_cosine_distance: float = Field(default=0.35, gt=0.0, lt=2.0)
+
     # Webhook events stuck in queued/ready_for_ai longer than this are re-enqueued
     stuck_webhook_event_minutes: int = 5
 

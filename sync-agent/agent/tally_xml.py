@@ -14,7 +14,46 @@ class TallyXMLError(RuntimeError):
 
 
 class TallyUnavailableError(TallyXMLError):
-    """TallyPrime is not reachable (closed, company not open, network). Transient: retry later."""
+    """TallyPrime is not reachable (closed, company not open, network). Transient: retry later.
+    Raised only when the request cannot have been processed by Tally."""
+
+
+class TallyResponseLostError(TallyXMLError):
+    """The request reached TallyPrime but no usable response came back (read timeout,
+    dropped connection, unreadable reply). For a voucher import the outcome is UNKNOWN:
+    the voucher may or may not exist, so it must not be written again automatically."""
+
+
+# XML 1.0 forbids most control characters, but Tally exports often contain them (e.g. &#4;).
+_INVALID_XML_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_CHAR_REF = re.compile(r"&#(x[0-9a-fA-F]+|[0-9]+);")
+
+
+def _is_valid_xml_codepoint(cp: int) -> bool:
+    return (
+        cp in (0x9, 0xA, 0xD)
+        or 0x20 <= cp <= 0xD7FF
+        or 0xE000 <= cp <= 0xFFFD
+        or 0x10000 <= cp <= 0x10FFFF
+    )
+
+
+def sanitize_tally_xml(xml_text: str) -> str:
+    """Drop characters and character references that are illegal in XML 1.0."""
+
+    def _ref(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        cp = int(raw[1:], 16) if raw[0] in "xX" else int(raw)
+        return match.group(0) if _is_valid_xml_codepoint(cp) else ""
+
+    return _INVALID_XML_CHARS.sub("", _CHAR_REF.sub(_ref, xml_text))
+
+
+def _parse_xml(xml_text: str) -> ET.Element:
+    try:
+        return ET.fromstring(sanitize_tally_xml(xml_text))
+    except ET.ParseError as exc:
+        raise TallyXMLError(f"Malformed Tally XML response: {exc}") from exc
 
 
 @dataclass
@@ -76,7 +115,7 @@ def build_export_debtors_xml(company_name: str) -> str:
 
 
 def parse_stock_items_xml(xml_text: str) -> list[dict[str, Any]]:
-    root = ET.fromstring(xml_text)
+    root = _parse_xml(xml_text)
     items: list[dict[str, Any]] = []
     for elem in root.findall(".//STOCKITEM"):
         name = (elem.attrib.get("NAME") or elem.findtext("NAME") or "").strip()
@@ -102,7 +141,7 @@ def parse_stock_items_xml(xml_text: str) -> list[dict[str, Any]]:
 
 
 def parse_debtors_xml(xml_text: str) -> list[dict[str, Any]]:
-    root = ET.fromstring(xml_text)
+    root = _parse_xml(xml_text)
     customers: list[dict[str, Any]] = []
     for elem in root.findall(".//LEDGER"):
         name = (elem.attrib.get("NAME") or elem.findtext("NAME") or "").strip()
@@ -207,11 +246,7 @@ def build_sales_order_xml(
 
 
 def parse_tally_import_response(xml_text: str) -> TallyImportResult:
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        raise TallyXMLError(f"Malformed Tally XML response: {exc}") from exc
-
+    root = _parse_xml(xml_text)
     created = int(root.findtext(".//CREATED") or "0")
     altered = int(root.findtext(".//ALTERED") or "0")
     last_vch_id = (root.findtext(".//LASTVCHID") or "").strip() or None
@@ -257,8 +292,11 @@ class TallyXMLClient:
                         content=xml_body.encode("utf-8"),
                         headers=headers,
                     )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            # Connection never established: Tally cannot have processed the request.
+            raise TallyUnavailableError(f"TallyPrime unreachable: {exc!r}") from exc
         except httpx.HTTPError as exc:
-            raise TallyUnavailableError(f"TallyPrime unreachable: {exc}") from exc
+            raise TallyResponseLostError(f"No response from TallyPrime: {exc!r}") from exc
 
         if resp.status_code >= 400:
             raise TallyUnavailableError(f"TallyPrime HTTP error ({resp.status_code})")
@@ -279,7 +317,11 @@ class TallyXMLClient:
             default_godown=self.default_godown,
         )
         xml_resp = await self._post_xml(xml_body)
-        result = parse_tally_import_response(xml_resp)
+        try:
+            result = parse_tally_import_response(xml_resp)
+        except TallyXMLError as exc:
+            # Tally answered but we cannot read whether it created the voucher.
+            raise TallyResponseLostError(str(exc)) from exc
         if result.line_error or (result.created == 0 and result.altered == 0):
             raise TallyXMLError(result.line_error or "TallyPrime did not create Sales Order")
         return result

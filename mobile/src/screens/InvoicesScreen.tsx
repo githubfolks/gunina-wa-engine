@@ -15,27 +15,40 @@ import { useAuth } from "../context/AuthContext";
 import type { InvoiceItem } from "../types/api";
 
 export const InvoicesScreen: React.FC = () => {
-  const { accessToken, primaryColor } = useAuth();
+  const { withAuth, primaryColor } = useAuth();
   const [invoices, setInvoices] = useState<InvoiceItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const loadInvoices = useCallback(async () => {
-    if (!accessToken) return;
     setError(null);
     try {
-      const data = await apiClient.listInvoices(accessToken);
+      const data = await withAuth((token) => apiClient.listInvoices(token));
       setInvoices(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load invoices");
     } finally {
       setLoading(false);
     }
-  }, [accessToken]);
+  }, [withAuth]);
 
   useEffect(() => {
     void loadInvoices();
   }, [loadInvoices]);
+
+  const openInvoice = useCallback(
+    async (invoiceId: string) => {
+      setError(null);
+      try {
+        // The browser cannot send our Authorization header, so open a short-lived signed link.
+        const url = await withAuth((token) => apiClient.createInvoiceDownloadUrl(token, invoiceId));
+        await Linking.openURL(url);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not open invoice");
+      }
+    },
+    [withAuth]
+  );
 
   if (loading) {
     return (
@@ -61,7 +74,7 @@ export const InvoicesScreen: React.FC = () => {
             </Text>
             <Pressable
               style={[styles.btn, { backgroundColor: primaryColor }]}
-              onPress={() => void Linking.openURL(apiClient.invoiceDownloadUrl(item.id))}
+              onPress={() => void openInvoice(item.id)}
             >
               <Text style={styles.btnText}>Download PDF</Text>
             </Pressable>

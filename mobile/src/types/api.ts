@@ -68,3 +68,8 @@ export interface InvoiceItem {
   invoice_date: string;
   amount: string;
 }
+
+export interface InvoiceDownloadLink {
+  download_path: string;
+  expires_in_seconds: number;
+}

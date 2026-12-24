@@ -66,6 +66,30 @@ def create_refresh_token(*, user_id: uuid.UUID, tenant_id: uuid.UUID, role: str)
     )
 
 
+INVOICE_DOWNLOAD_TOKEN_TYPE = "invoice_download"
+INVOICE_DOWNLOAD_TOKEN_TTL = timedelta(minutes=5)
+
+
+def create_invoice_download_token(
+    *, user_id: uuid.UUID, tenant_id: uuid.UUID, role: str, invoice_id: uuid.UUID
+) -> str:
+    """Short-lived token for opening one invoice PDF in a browser, where the app cannot
+    attach an Authorization header. Scoped to a single invoice."""
+    settings = get_settings()
+    now = datetime.now(UTC)
+    payload: dict[str, Any] = {
+        "sub": str(user_id),
+        "tenant_id": str(tenant_id),
+        "role": role,
+        "type": INVOICE_DOWNLOAD_TOKEN_TYPE,
+        "invoice_id": str(invoice_id),
+        "jti": str(uuid.uuid4()),
+        "iat": int(now.timestamp()),
+        "exp": int((now + INVOICE_DOWNLOAD_TOKEN_TTL).timestamp()),
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
 def decode_token(token: str) -> dict[str, Any]:
     settings = get_settings()
     return jwt.decode(

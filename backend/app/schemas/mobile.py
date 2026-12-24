@@ -39,6 +39,11 @@ class InvoiceRead(BaseModel):
     amount: Decimal
 
 
+class InvoiceDownloadLink(BaseModel):
+    download_path: str  # relative to the API base URL
+    expires_in_seconds: int
+
+
 class TaskStatusUpdateRequest(BaseModel):
     status: Literal["completed"]
     order_status: Literal["packed", "dispatched", "delivered"] | None = None

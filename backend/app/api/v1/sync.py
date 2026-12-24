@@ -16,6 +16,9 @@ from app.schemas.sync import (
     OutboundOrderPayload,
 )
 from app.schemas.tenant import SyncAgentRead
+from app.services.embedding_service import enqueue_embedding_job
+from app.services.media_storage import MediaStorage, get_media_storage
+from app.services.queue import JobEnqueuer, get_job_enqueuer
 from app.services.sync_service import (
     ack_outbound_order,
     fetch_queued_outbound_orders,
@@ -43,8 +46,12 @@ async def inbound_catalog(
     payload: InboundCatalogBatchRequest,
     agent: SyncAgent = Depends(get_current_sync_agent),
     db: AsyncSession = Depends(get_db),
+    enqueuer: JobEnqueuer = Depends(get_job_enqueuer),
 ) -> InboundSyncSummary:
-    return await sync_inbound_catalog(db, agent=agent, items=payload.items)
+    summary = await sync_inbound_catalog(db, agent=agent, items=payload.items)
+    if summary.processed:
+        await enqueue_embedding_job(enqueuer, agent.tenant_id)
+    return summary
 
 
 @router.post("/inbound/customers", response_model=InboundSyncSummary)
@@ -61,8 +68,11 @@ async def inbound_invoices(
     payload: InboundInvoiceBatchRequest,
     agent: SyncAgent = Depends(get_current_sync_agent),
     db: AsyncSession = Depends(get_db),
+    storage: MediaStorage = Depends(get_media_storage),
 ) -> InboundSyncSummary:
-    return await sync_inbound_invoices(db, agent=agent, invoices=payload.invoices)
+    return await sync_inbound_invoices(
+        db, agent=agent, invoices=payload.invoices, storage=storage
+    )
 
 
 @router.get("/outbound/orders", response_model=list[OutboundOrderPayload])

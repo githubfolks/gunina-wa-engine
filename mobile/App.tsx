@@ -1,6 +1,6 @@
 import { StatusBar } from "expo-status-bar";
 import React, { useState } from "react";
-import { Pressable, SafeAreaView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, SafeAreaView, StyleSheet, Text, View } from "react-native";
 
 import { AuthProvider, useAuth } from "./src/context/AuthContext";
 import { ApprovalsScreen } from "./src/screens/ApprovalsScreen";
@@ -12,11 +12,19 @@ import { TasksScreen } from "./src/screens/TasksScreen";
 type TabKey = "approvals" | "orders" | "tasks" | "invoices";
 
 const MainShell: React.FC = () => {
-  const { user, branding, primaryColor, logout } = useAuth();
+  const { restoring, user, branding, primaryColor, logout } = useAuth();
   const isApprover = user?.role === "admin" || user?.role === "manager";
   const isStaff = user?.role !== "dealer";
 
   const [activeTab, setActiveTab] = useState<TabKey>(isApprover ? "approvals" : "orders");
+
+  if (restoring) {
+    return (
+      <View style={styles.center}>
+        <ActivityIndicator size="large" />
+      </View>
+    );
+  }
 
   if (!user) {
     return <LoginScreen />;
@@ -41,7 +49,7 @@ const MainShell: React.FC = () => {
             {user.full_name} ({user.role})
           </Text>
         </View>
-        <Pressable onPress={logout} style={styles.logoutBtn}>
+        <Pressable onPress={() => void logout()} style={styles.logoutBtn}>
           <Text style={styles.logoutText}>Sign Out</Text>
         </Pressable>
       </View>
@@ -87,6 +95,7 @@ export default function App() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: "#F8FAFC" },
+  center: { flex: 1, justifyContent: "center", alignItems: "center" },
   header: {
     flexDirection: "row",
     justifyContent: "space-between",

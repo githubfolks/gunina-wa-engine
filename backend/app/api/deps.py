@@ -37,7 +37,11 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token type",
         )
+    return await load_active_user_from_claims(db, payload)
 
+
+async def load_active_user_from_claims(db: AsyncSession, payload: dict[str, object]) -> User:
+    """Resolve a decoded token's subject to an active user in an active tenant."""
     try:
         user_id = uuid.UUID(str(payload["sub"]))
         tenant_id = uuid.UUID(str(payload["tenant_id"]))
