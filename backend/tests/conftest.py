@@ -58,7 +58,18 @@ class FakeMetaAPI:
 
     @property
     def texts(self) -> list[str]:
-        return [m["text"]["body"] for m in self.sent if m.get("type") == "text"]
+        """Bodies of every reply sent, plain text or interactive (buttons / menu)."""
+        out: list[str] = []
+        for m in self.sent:
+            if m.get("type") == "text":
+                out.append(m["text"]["body"])
+            elif m.get("type") == "interactive":
+                out.append(m["interactive"]["body"]["text"])
+        return out
+
+    @property
+    def interactive(self) -> list[dict[str, Any]]:
+        return [m["interactive"] for m in self.sent if m.get("type") == "interactive"]
 
 
 @pytest.fixture(scope="session")

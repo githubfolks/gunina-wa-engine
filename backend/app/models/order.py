@@ -97,6 +97,8 @@ class WebhookEvent(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base)
     media_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     media_mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     media_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Id of the button or list row the customer tapped (message_type "interactive").
+    interactive_reply_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     signature_valid: Mapped[bool] = mapped_column(Boolean, nullable=False)
     processing_status: Mapped[str] = mapped_column(String(32), nullable=False, default="received")

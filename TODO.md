@@ -39,6 +39,12 @@ work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
 - [ ] **Monitoring.** Done: optional Sentry for API and worker (`SENTRY_DSN`, no bodies,
       headers, query strings or variables sent). Still to do: create the Sentry project and an
       external uptime check on `https://<domain>/health`.
+- [x] **Buttons and welcome menu.** Order summaries carry Confirm / Edit / Cancel buttons tied
+      to that draft (a stale or repeated tap never places an order); "hi", "menu" etc. and
+      unclear messages open a menu: Place an order, Repeat last order, My orders, Talk to our
+      team. Taps are handled without the AI; typed CONFIRM / CANCEL still work.
+- [ ] **Edit a draft in place.** The Edit button asks for the full corrected list, because a
+      new list replaces the draft. "Make ghee 5" or "remove oil" should change one line.
 - [x] **WhatsApp opt-out.** STOP / UNSUBSCRIBE opts out of order updates (START opts back in);
       skipped updates are logged with the reason.
 - [x] **Surface template failures.** Health summary and the console overview show failed and

@@ -1,6 +1,6 @@
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -19,8 +19,15 @@ from app.integrations.ai_providers import (
 )
 from app.integrations.whatsapp_client import MetaWhatsAppClient, WhatsAppAPIError
 from app.models.audit import AuditLog
-from app.models.catalog import Customer
-from app.models.order import Conversation, ConversationState, Order, OrderStatus, WebhookEvent
+from app.models.catalog import CatalogItem, Customer
+from app.models.order import (
+    Conversation,
+    ConversationState,
+    Order,
+    OrderItem,
+    OrderStatus,
+    WebhookEvent,
+)
 from app.models.tenant import Tenant
 from app.schemas.ai import AIExtractionResult, CustomerIntent, ExtractedLineItem
 from app.services.escalation_service import open_escalation_task
@@ -60,6 +67,10 @@ class OrchestrationOutcome:
     order_total: Decimal | None = None
     # Set when this message opened a new escalation task (staff are pushed after commit).
     escalation_task_id: uuid.UUID | None = None
+    # Quick-reply buttons sent with the reply, as (id, title) pairs.
+    buttons: list[tuple[str, str]] = field(default_factory=list)
+    # Send the reply with the main menu (a WhatsApp list) attached.
+    show_menu: bool = False
 
 
 CONFIRM_PROMPT = "Please reply CONFIRM to place your order, or CANCEL to discard it."
@@ -68,6 +79,51 @@ DRAFT_EXPIRED_REPLY = (
     "Please send your item list again."
 )
 PRICE_CHANGED_PREFIX = "Prices have changed since your last summary. Updated order:"
+DRAFT_CANCELLED_REPLY = "Your draft order has been cancelled. Send a new list anytime."
+
+# ---- Main menu and buttons. Taps arrive as "interactive" events carrying these ids and are
+# handled without the AI. Meta limits: button title 20 chars, list row title 24, description
+# 72, button/list body 1024 (we keep list bodies to the same limit).
+INTERACTIVE_BODY_LIMIT = 1024
+MENU_BUTTON_LABEL = "Menu"
+MENU_ORDER, MENU_REORDER, MENU_STATUS, MENU_STAFF = (
+    "menu:order", "menu:reorder", "menu:status", "menu:staff",
+)
+MENU_ROWS: list[tuple[str, str, str]] = [
+    (MENU_ORDER, "Place an order", "Type it, send a voice note or a photo of your list"),
+    (MENU_REORDER, "Repeat last order", "Same items as your last order, at today's rates"),
+    (MENU_STATUS, "My orders", "Status of your recent orders"),
+    (MENU_STAFF, "Talk to our team", "Someone from our team will reply here"),
+]
+WELCOME_REPLY = (
+    "Namaste! How can we help you today?\n"
+    "Tap Menu below, or just send your order as a message, voice note or photo."
+)
+# Whole-message greetings that open the menu without asking the AI.
+GREETING_KEYWORDS = frozenset({
+    "hi", "hii", "hiii", "hello", "helo", "hey", "namaste", "namaskar", "menu", "help",
+})
+ORDER_HOW_TO_REPLY = (
+    "Send your item list with quantities, for example: Desi Ghee 1L 10 tin.\n"
+    "You can type it, send a voice note, or send a photo of a handwritten list."
+)
+STAFF_REPLY = "I've asked our team to get in touch. They will reply to you here shortly."
+NO_PREVIOUS_ORDER_REPLY = (
+    "I couldn't find an earlier order to repeat. Send your item list to place a new order."
+)
+EDIT_DRAFT_REPLY = (
+    "Send the corrected item list (all items, with quantities) and I'll replace this draft. "
+    "Your current draft stays open until then."
+)
+STALE_BUTTON_REPLY = (
+    "That order summary is no longer open (it was already placed, cancelled or has expired)."
+)
+OLD_SUMMARY_REPLY = (
+    "That button is from an earlier order summary. "
+    "Please use the buttons on your latest summary."
+)
+SHORT_BUTTON_PROMPT = "Place this order?"
+CONFIRM_TITLE, EDIT_TITLE, CANCEL_TITLE = "Confirm", "Edit", "Cancel"
 
 # WhatsApp opt-out keywords (exact message, case-insensitive). Opted-out customers still get
 # replies when they write to us, but no proactive order updates or templates.
@@ -146,7 +202,24 @@ def _draft_payload(priced: PricedDraftResult) -> dict[str, object]:
         ],
         "subtotal": str(priced.subtotal),
         "created_at": datetime.now(UTC).isoformat(),
+        # Ties the summary's buttons to this draft, so a tap on an older summary can't
+        # confirm a newer one.
+        "draft_id": uuid.uuid4().hex[:12],
     }
+
+
+def _summary_buttons(draft_id: str) -> list[tuple[str, str]]:
+    return [
+        (f"order:confirm:{draft_id}", CONFIRM_TITLE),
+        (f"order:edit:{draft_id}", EDIT_TITLE),
+        (f"order:cancel:{draft_id}", CANCEL_TITLE),
+    ]
+
+
+def _is_greeting(event: WebhookEvent) -> bool:
+    if event.message_type != "text" or not event.text_body:
+        return False
+    return " ".join(event.text_body.strip().lower().split()).strip(".!") in GREETING_KEYWORDS
 
 
 def _draft_expired(draft: dict[str, object], now: datetime) -> bool:
@@ -184,10 +257,25 @@ def _format_confirmation_summary(priced: PricedDraftResult) -> str:
                 f"- {w.item_name}: requested {w.requested_qty} {w.unit}, "
                 f"currently synced stock {w.available_stock} {w.unit}."
             )
-        lines.append("Reply with updated quantities to adjust, or reply 'CONFIRM' to proceed.")
+        lines.append("Tap Edit to change quantities, or Confirm to proceed.")
     else:
-        lines.append("Reply 'CONFIRM' to place this order or 'CANCEL' to discard.")
+        lines.append("Tap Confirm to place this order, Edit to change it, or Cancel.")
+    lines.append("(You can also reply CONFIRM or CANCEL.)")
     return "\n".join(lines)
+
+
+def _summary_outcome(
+    conv: Conversation, priced: PricedDraftResult, *, prefix: str = ""
+) -> OrchestrationOutcome:
+    """Open (or replace) the customer's draft and reply with its summary and buttons."""
+    conv.draft_payload = _draft_payload(priced)
+    conv.state = ConversationState.AWAITING_CONFIRMATION.value
+    summary = _format_confirmation_summary(priced)
+    return OrchestrationOutcome(
+        reply_text=f"{prefix}\n{summary}" if prefix else summary,
+        conversation_state=conv.state,
+        buttons=_summary_buttons(str(conv.draft_payload["draft_id"])),
+    )
 
 
 async def _get_or_create_conversation(
@@ -326,28 +414,42 @@ async def process_ready_webhook_event(
         )
         return outcome
 
-    catalog_preview = await search_catalog_items(db, tenant_id=tenant.id, limit=25)
-    catalog_context = [f"{c.sku} | {c.tally_item_name} ({c.unit})" for c in catalog_preview]
-    media_storage = storage or get_media_storage()
-
     try:
-        extraction = await _extract_from_event(
-            event=event,
-            conversation_state=conv.state,
-            catalog_context=catalog_context,
-            stt_provider=stt_provider,
-            extraction_provider=extraction_provider,
-            storage=media_storage,
-        )
-        outcome = await _apply_state_transition(
-            db=db,
-            tenant=tenant,
-            customer=customer,
-            conv=conv,
-            event=event,
-            extraction=extraction,
-            embedding_provider=embedding_provider,
-        )
+        if event.message_type == "interactive":
+            outcome = await _handle_reply_tap(
+                db=db,
+                tenant=tenant,
+                customer=customer,
+                conv=conv,
+                event=event,
+                embedding_provider=embedding_provider,
+            )
+        elif _is_greeting(event):
+            outcome = OrchestrationOutcome(
+                reply_text=WELCOME_REPLY, conversation_state=conv.state, show_menu=True
+            )
+        else:
+            catalog_preview = await search_catalog_items(db, tenant_id=tenant.id, limit=25)
+            catalog_context = [
+                f"{c.sku} | {c.tally_item_name} ({c.unit})" for c in catalog_preview
+            ]
+            extraction = await _extract_from_event(
+                event=event,
+                conversation_state=conv.state,
+                catalog_context=catalog_context,
+                stt_provider=stt_provider,
+                extraction_provider=extraction_provider,
+                storage=storage or get_media_storage(),
+            )
+            outcome = await _apply_state_transition(
+                db=db,
+                tenant=tenant,
+                customer=customer,
+                conv=conv,
+                event=event,
+                extraction=extraction,
+                embedding_provider=embedding_provider,
+            )
     except (AIProviderError, FileNotFoundError, ValueError) as exc:
         await _handle_ai_failure(
             db,
@@ -375,7 +477,7 @@ async def process_ready_webhook_event(
     event.error_message = None
     await db.commit()
 
-    await _send_reply_if_configured(tenant, customer.whatsapp_phone, outcome.reply_text, wa_client)
+    await _send_outcome(tenant, customer.whatsapp_phone, outcome, wa_client)
     await _notify_staff_of_new_order(db, push_provider, tenant_id=tenant.id, outcome=outcome)
     if outcome.escalation_task_id is not None:
         await notify_escalation(
@@ -603,8 +705,7 @@ async def _apply_state_transition(
         conv.state = ConversationState.IDLE.value
         conv.draft_payload = {}
         return OrchestrationOutcome(
-            reply_text="Your draft order has been cancelled. Send a new list anytime.",
-            conversation_state=conv.state,
+            reply_text=DRAFT_CANCELLED_REPLY, conversation_state=conv.state
         )
 
     if extraction.intent == CustomerIntent.ORDER_STATUS:
@@ -665,75 +766,13 @@ async def _apply_state_transition(
         if extraction.confidence < get_settings().ai_min_confidence:
             # Never place an order on a message we're unsure was a confirmation.
             return OrchestrationOutcome(reply_text=CONFIRM_PROMPT, conversation_state=conv.state)
-        if _draft_expired(conv.draft_payload, datetime.now(UTC)):
-            conv.state = ConversationState.IDLE.value
-            conv.draft_payload = {}
-            return OrchestrationOutcome(
-                reply_text=DRAFT_EXPIRED_REPLY, conversation_state=conv.state
-            )
-        draft_items = [
-            ExtractedLineItem(
-                raw_item_name=i["sku"],
-                quantity=Decimal(str(i["quantity"])),
-                unit=i.get("unit"),
-            )
-            for i in conv.draft_payload["items"]
-        ]
-        # Re-price live against catalog_items so prices are always verified at confirmation time
-        priced = await price_draft_items(
-            db,
-            tenant_id=tenant.id,
-            extracted_items=draft_items,
-            embedding_provider=embedding_provider,
-        )
-        if priced.unmapped_items or not priced.priced_items:
-            conv.state = ConversationState.ESCALATED.value
-            return OrchestrationOutcome(
-                reply_text=(
-                    "One or more items in your draft are no longer active in our catalog. "
-                    "Please re-submit your order or contact our team."
-                ),
-                conversation_state=conv.state,
-                escalated=True,
-            )
-        if _prices_changed(conv.draft_payload, priced):
-            # The customer agreed to the old total; show the new one and ask again.
-            conv.draft_payload = _draft_payload(priced)
-            return OrchestrationOutcome(
-                reply_text=f"{PRICE_CHANGED_PREFIX}\n{_format_confirmation_summary(priced)}",
-                conversation_state=conv.state,
-            )
-
-        media_urls = [event.media_object_key] if event.media_object_key else []
-        finalized = await finalize_confirmed_order(
-            db,
+        return await _confirm_draft(
+            db=db,
             tenant=tenant,
             customer=customer,
-            priced_draft=priced,
-            raw_input_media_urls=media_urls,
-        )
-        conv.state = ConversationState.IDLE.value
-        conv.draft_payload = {}
-
-        if finalized.requires_credit_approval:
-            reply = (
-                f"Order {finalized.order.order_reference} (Rs.{finalized.order.total_amount} "
-                "+ GST as applicable) has been received and is awaiting credit approval. "
-                "We will notify you once approved."
-            )
-        else:
-            reply = (
-                f"Order {finalized.order.order_reference} (Rs.{finalized.order.total_amount} "
-                "+ GST as applicable) is confirmed and queued for dispatch."
-            )
-        return OrchestrationOutcome(
-            reply_text=reply,
-            conversation_state=conv.state,
-            order_reference=finalized.order.order_reference,
-            requires_credit_approval=finalized.requires_credit_approval,
-            task_id=finalized.task.id,
-            task_assigned_user_id=finalized.task.assigned_user_id,
-            order_total=finalized.order.total_amount,
+            conv=conv,
+            event=event,
+            embedding_provider=embedding_provider,
         )
 
     if extraction.intent == CustomerIntent.PLACE_ORDER and extraction.items:
@@ -765,12 +804,7 @@ async def _apply_state_transition(
                 escalated=True,
             )
 
-        conv.draft_payload = _draft_payload(priced)
-        conv.state = ConversationState.AWAITING_CONFIRMATION.value
-        return OrchestrationOutcome(
-            reply_text=_format_confirmation_summary(priced),
-            conversation_state=conv.state,
-        )
+        return _summary_outcome(conv, priced)
 
     return OrchestrationOutcome(
         reply_text=(
@@ -778,6 +812,85 @@ async def _apply_state_transition(
             or "Please send your item list (text, voice note, or photo) to place an order."
         ),
         conversation_state=conv.state,
+        show_menu=True,
+    )
+
+
+async def _confirm_draft(
+    *,
+    db: AsyncSession,
+    tenant: Tenant,
+    customer: Customer,
+    conv: Conversation,
+    event: WebhookEvent,
+    embedding_provider: EmbeddingProvider | None,
+) -> OrchestrationOutcome:
+    """Place the customer's open draft: re-price it live, then finalize (or re-ask on change)."""
+    if _draft_expired(conv.draft_payload, datetime.now(UTC)):
+        conv.state = ConversationState.IDLE.value
+        conv.draft_payload = {}
+        return OrchestrationOutcome(
+            reply_text=DRAFT_EXPIRED_REPLY, conversation_state=conv.state
+        )
+    draft_items = [
+        ExtractedLineItem(
+            raw_item_name=i["sku"],
+            quantity=Decimal(str(i["quantity"])),
+            unit=i.get("unit"),
+        )
+        for i in conv.draft_payload["items"]
+    ]
+    # Re-price live against catalog_items so prices are always verified at confirmation time
+    priced = await price_draft_items(
+        db,
+        tenant_id=tenant.id,
+        extracted_items=draft_items,
+        embedding_provider=embedding_provider,
+    )
+    if priced.unmapped_items or not priced.priced_items:
+        conv.state = ConversationState.ESCALATED.value
+        return OrchestrationOutcome(
+            reply_text=(
+                "One or more items in your draft are no longer active in our catalog. "
+                "Please re-submit your order or contact our team."
+            ),
+            conversation_state=conv.state,
+            escalated=True,
+        )
+    if _prices_changed(conv.draft_payload, priced):
+        # The customer agreed to the old total; show the new one and ask again.
+        return _summary_outcome(conv, priced, prefix=PRICE_CHANGED_PREFIX)
+
+    media_urls = [event.media_object_key] if event.media_object_key else []
+    finalized = await finalize_confirmed_order(
+        db,
+        tenant=tenant,
+        customer=customer,
+        priced_draft=priced,
+        raw_input_media_urls=media_urls,
+    )
+    conv.state = ConversationState.IDLE.value
+    conv.draft_payload = {}
+
+    if finalized.requires_credit_approval:
+        reply = (
+            f"Order {finalized.order.order_reference} (Rs.{finalized.order.total_amount} "
+            "+ GST as applicable) has been received and is awaiting credit approval. "
+            "We will notify you once approved."
+        )
+    else:
+        reply = (
+            f"Order {finalized.order.order_reference} (Rs.{finalized.order.total_amount} "
+            "+ GST as applicable) is confirmed and queued for dispatch."
+        )
+    return OrchestrationOutcome(
+        reply_text=reply,
+        conversation_state=conv.state,
+        order_reference=finalized.order.order_reference,
+        requires_credit_approval=finalized.requires_credit_approval,
+        task_id=finalized.task.id,
+        task_assigned_user_id=finalized.task.assigned_user_id,
+        order_total=finalized.order.total_amount,
     )
 
 
@@ -804,3 +917,209 @@ async def _send_reply_if_configured(
             "Failed to dispatch WhatsApp reply",
             extra={"extra_data": {"tenant_id": str(tenant.id), "error": str(exc)}},
         )
+
+
+async def _handle_reply_tap(
+    *,
+    db: AsyncSession,
+    tenant: Tenant,
+    customer: Customer,
+    conv: Conversation,
+    event: WebhookEvent,
+    embedding_provider: EmbeddingProvider | None,
+) -> OrchestrationOutcome:
+    """Act on a tapped button or menu row. Deterministic: the AI is never asked."""
+    reply_id = event.interactive_reply_id or ""
+
+    if reply_id.startswith("order:"):
+        _, action, draft_id = (reply_id.split(":", 2) + ["", ""])[:3]
+        open_draft_id = (
+            str(conv.draft_payload.get("draft_id") or "")
+            if conv.state == ConversationState.AWAITING_CONFIRMATION.value
+            and conv.draft_payload.get("items")
+            else ""
+        )
+        if not open_draft_id:
+            # Already placed, cancelled or expired: a second tap must never re-order.
+            return OrchestrationOutcome(
+                reply_text=STALE_BUTTON_REPLY, conversation_state=conv.state, show_menu=True
+            )
+        if draft_id != open_draft_id:
+            return OrchestrationOutcome(
+                reply_text=OLD_SUMMARY_REPLY, conversation_state=conv.state
+            )
+        if action == "confirm":
+            return await _confirm_draft(
+                db=db,
+                tenant=tenant,
+                customer=customer,
+                conv=conv,
+                event=event,
+                embedding_provider=embedding_provider,
+            )
+        if action == "edit":
+            return OrchestrationOutcome(reply_text=EDIT_DRAFT_REPLY, conversation_state=conv.state)
+        if action == "cancel":
+            conv.state = ConversationState.IDLE.value
+            conv.draft_payload = {}
+            return OrchestrationOutcome(
+                reply_text=DRAFT_CANCELLED_REPLY, conversation_state=conv.state, show_menu=True
+            )
+
+    if reply_id == MENU_ORDER:
+        return OrchestrationOutcome(reply_text=ORDER_HOW_TO_REPLY, conversation_state=conv.state)
+    if reply_id == MENU_REORDER:
+        return await _repeat_last_order(db, tenant=tenant, customer=customer, conv=conv)
+    if reply_id == MENU_STATUS:
+        return OrchestrationOutcome(
+            reply_text=await _order_status_reply(db, tenant_id=tenant.id, customer=customer),
+            conversation_state=conv.state,
+        )
+    if reply_id == MENU_STAFF:
+        return OrchestrationOutcome(
+            reply_text=STAFF_REPLY, conversation_state=conv.state, escalated=True
+        )
+    # Unknown id (e.g. a button from an older bot version): offer the menu.
+    return OrchestrationOutcome(
+        reply_text=WELCOME_REPLY, conversation_state=conv.state, show_menu=True
+    )
+
+
+def _plain_qty(qty: Decimal) -> Decimal:
+    """3.000 -> 3 and 2.500 -> 2.5 (order lines store three decimals), never 1E+1."""
+    q = Decimal(qty)
+    return q.quantize(Decimal(1)) if q == q.to_integral_value() else q.normalize()
+
+
+async def _repeat_last_order(
+    db: AsyncSession, *, tenant: Tenant, customer: Customer, conv: Conversation
+) -> OrchestrationOutcome:
+    """Draft the customer's last placed order again at today's verified rates.
+
+    Items are matched by exact SKU only (no semantic search), so an item that has since been
+    deactivated is listed as left out rather than swapped for a look-alike.
+    """
+    last = (
+        await db.execute(
+            select(Order)
+            .where(
+                Order.tenant_id == tenant.id,
+                Order.customer_id == customer.id,
+                Order.status.notin_(
+                    [
+                        OrderStatus.DRAFT.value,
+                        OrderStatus.CANCELLED.value,
+                        OrderStatus.REJECTED.value,
+                    ]
+                ),
+            )
+            .order_by(Order.created_at.desc(), Order.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    rows = (
+        (
+            await db.execute(
+                select(OrderItem, CatalogItem.sku)
+                .join(CatalogItem, CatalogItem.id == OrderItem.catalog_item_id)
+                .where(OrderItem.tenant_id == tenant.id, OrderItem.order_id == last.id)
+                .order_by(OrderItem.created_at, OrderItem.id)
+            )
+        ).all()
+        if last is not None
+        else []
+    )
+    if last is None or not rows:
+        return OrchestrationOutcome(
+            reply_text=NO_PREVIOUS_ORDER_REPLY, conversation_state=conv.state
+        )
+
+    names = {sku: item.item_name_snapshot for item, sku in rows}
+    priced = await price_draft_items(
+        db,
+        tenant_id=tenant.id,
+        extracted_items=[
+            ExtractedLineItem(raw_item_name=sku, quantity=_plain_qty(item.quantity), unit=item.unit)
+            for item, sku in rows
+        ],
+        embedding_provider=None,
+    )
+    left_out = [names.get(raw.removesuffix(" (price not available)"), raw)
+                for raw in priced.unmapped_items]
+    if not priced.priced_items:
+        return OrchestrationOutcome(
+            reply_text=(
+                f"None of the items from order {last.order_reference} are available now. "
+                "Please send a new item list."
+            ),
+            conversation_state=conv.state,
+        )
+    prefix = f"Repeat of order {last.order_reference} at today's rates."
+    if left_out:
+        prefix += f"\nLeft out (no longer available): {', '.join(left_out)}"
+    return _summary_outcome(conv, priced, prefix=prefix)
+
+
+async def _send_outcome(
+    tenant: Tenant,
+    to_phone: str | None,
+    outcome: OrchestrationOutcome,
+    wa_client: MetaWhatsAppClient | None,
+) -> None:
+    """Send the reply, with its buttons or the menu when it has them.
+
+    A body too long for an interactive message goes out as plain text first, followed by the
+    buttons or menu under a short prompt. If Meta rejects the interactive message, the reply
+    is sent as plain text: summaries also say "reply CONFIRM or CANCEL", so typing still works.
+    """
+    if not outcome.buttons and not outcome.show_menu:
+        await _send_reply_if_configured(tenant, to_phone, outcome.reply_text, wa_client)
+        return
+    if wa_client is None or not to_phone:
+        return
+    if not tenant.wa_phone_number_id or not tenant.wa_access_token_enc:
+        return
+
+    text_sent = False
+    try:
+        token = decrypt_secret(tenant.wa_access_token_enc)
+        body = outcome.reply_text
+        if len(body) > INTERACTIVE_BODY_LIMIT:
+            await wa_client.send_text_message(
+                phone_number_id=tenant.wa_phone_number_id,
+                access_token=token,
+                to_phone=to_phone,
+                body=body,
+            )
+            text_sent = True
+            body = SHORT_BUTTON_PROMPT if outcome.buttons else WELCOME_REPLY
+        if outcome.buttons:
+            await wa_client.send_reply_buttons(
+                phone_number_id=tenant.wa_phone_number_id,
+                access_token=token,
+                to_phone=to_phone,
+                body=body,
+                buttons=outcome.buttons,
+            )
+        else:
+            await wa_client.send_list_message(
+                phone_number_id=tenant.wa_phone_number_id,
+                access_token=token,
+                to_phone=to_phone,
+                body=body,
+                button_label=MENU_BUTTON_LABEL,
+                rows=MENU_ROWS,
+            )
+    except (WhatsAppAPIError, ValueError) as exc:
+        logger.warning(
+            "Failed to send interactive WhatsApp reply",
+            extra={
+                "extra_data": {
+                    "tenant_id": str(tenant.id),
+                    "error": str(exc),
+                    "fallback_to_text": not text_sent,
+                }
+            },
+        )
+        if not text_sent:
+            await _send_reply_if_configured(tenant, to_phone, outcome.reply_text, wa_client)
