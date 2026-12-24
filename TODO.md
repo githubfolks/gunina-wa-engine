@@ -43,8 +43,11 @@ work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
       to that draft (a stale or repeated tap never places an order); "hi", "menu" etc. and
       unclear messages open a menu: Place an order, Repeat last order, My orders, Talk to our
       team. Taps are handled without the AI; typed CONFIRM / CANCEL still work.
-- [ ] **Edit a draft in place.** The Edit button asks for the full corrected list, because a
-      new list replaces the draft. "Make ghee 5" or "remove oil" should change one line.
+- [x] **Edit a draft in place.** "Ghee 5 kar do", "oil hatao", "2 aur sugar" (typed or a
+      voice note) change just those lines and re-price from Tally; a change that can't be
+      applied leaves the draft as it was. A complete new list still replaces the draft.
+- [ ] **Check edits with real Gemini output** in the pilot: whether Hinglish edits come back
+      as `modify_order` rather than a new list (the prompt asks for it; tests use a stub).
 - [x] **WhatsApp opt-out.** STOP / UNSUBSCRIBE opts out of order updates (START opts back in);
       skipped updates are logged with the reason.
 - [x] **Surface template failures.** Health summary and the console overview show failed and

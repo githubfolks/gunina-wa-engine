@@ -29,7 +29,12 @@ from app.models.order import (
     WebhookEvent,
 )
 from app.models.tenant import Tenant
-from app.schemas.ai import AIExtractionResult, CustomerIntent, ExtractedLineItem
+from app.schemas.ai import (
+    AIExtractionResult,
+    CustomerIntent,
+    DraftChangeAction,
+    ExtractedLineItem,
+)
 from app.services.escalation_service import open_escalation_task
 from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.notification_service import (
@@ -43,7 +48,11 @@ from app.services.order_engine import (
     price_draft_items,
 )
 from app.services.push_service import PushProvider
-from app.services.rag_service import search_catalog_items, search_store_policies
+from app.services.rag_service import (
+    resolve_catalog_item,
+    search_catalog_items,
+    search_store_policies,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +121,18 @@ NO_PREVIOUS_ORDER_REPLY = (
     "I couldn't find an earlier order to repeat. Send your item list to place a new order."
 )
 EDIT_DRAFT_REPLY = (
-    "Send the corrected item list (all items, with quantities) and I'll replace this draft. "
-    "Your current draft stays open until then."
+    "Tell me what to change, for example: \"ghee 5 kar do\", \"oil hatao\" or "
+    "\"add 2 sugar\". You can type it or send a voice note.\n"
+    "Or send a complete new list to replace this order."
 )
+NO_OPEN_DRAFT_REPLY = (
+    "You don't have an order waiting for confirmation. Send your item list to start one."
+)
+UNCLEAR_CHANGE_REPLY = (
+    "I'm not sure what to change. Tell me the item and the new quantity, for example: "
+    "\"ghee 5 kar do\" or \"oil hatao\". Your order is unchanged."
+)
+ALL_ITEMS_REMOVED_REPLY = "You removed every item, so this order has been cancelled."
 STALE_BUTTON_REPLY = (
     "That order summary is no longer open (it was already placed, cancelled or has expired)."
 )
@@ -194,6 +212,7 @@ def _draft_payload(priced: PricedDraftResult) -> dict[str, object]:
         "items": [
             {
                 "sku": p.sku,
+                "name": p.item_name,
                 "quantity": str(p.quantity),
                 "unit": p.unit,
                 "unit_price": str(p.unit_price),
@@ -436,6 +455,7 @@ async def process_ready_webhook_event(
             extraction = await _extract_from_event(
                 event=event,
                 conversation_state=conv.state,
+                draft_items=_draft_context(conv),
                 catalog_context=catalog_context,
                 stt_provider=stt_provider,
                 extraction_provider=extraction_provider,
@@ -651,6 +671,7 @@ async def _extract_from_event(
     *,
     event: WebhookEvent,
     conversation_state: str,
+    draft_items: list[str],
     catalog_context: list[str],
     stt_provider: STTProvider,
     extraction_provider: OrderExtractionProvider,
@@ -662,6 +683,7 @@ async def _extract_from_event(
             text,
             catalog_context=catalog_context,
             conversation_state=conversation_state,
+            draft_items=draft_items,
         )
 
     if event.message_type == "audio":
@@ -675,6 +697,7 @@ async def _extract_from_event(
             transcript,
             catalog_context=catalog_context,
             conversation_state=conversation_state,
+            draft_items=draft_items,
         )
 
     if event.message_type in {"image", "document"}:
@@ -772,6 +795,15 @@ async def _apply_state_transition(
             customer=customer,
             conv=conv,
             event=event,
+            embedding_provider=embedding_provider,
+        )
+
+    if extraction.intent == CustomerIntent.MODIFY_ORDER:
+        return await _modify_draft(
+            db=db,
+            tenant=tenant,
+            conv=conv,
+            extraction=extraction,
             embedding_provider=embedding_provider,
         )
 
@@ -1123,3 +1155,132 @@ async def _send_outcome(
         )
         if not text_sent:
             await _send_reply_if_configured(tenant, to_phone, outcome.reply_text, wa_client)
+
+
+def _open_draft_items(conv: Conversation) -> list[dict[str, str]]:
+    if conv.state != ConversationState.AWAITING_CONFIRMATION.value:
+        return []
+    return list(conv.draft_payload.get("items") or [])
+
+
+def _draft_context(conv: Conversation) -> list[str]:
+    """The open draft as the AI sees it, so "make the ghee 5" can name a draft item."""
+    return [
+        f"{i.get('name') or i['sku']} (SKU {i['sku']}): {_plain_qty(Decimal(str(i['quantity'])))}"
+        f" {i.get('unit') or ''}".rstrip()
+        for i in _open_draft_items(conv)
+    ]
+
+
+async def _modify_draft(
+    *,
+    db: AsyncSession,
+    tenant: Tenant,
+    conv: Conversation,
+    extraction: AIExtractionResult,
+    embedding_provider: EmbeddingProvider | None,
+) -> OrchestrationOutcome:
+    """Apply "change one line" edits to the open draft, all or nothing, then re-price it.
+
+    Item names are matched to draft lines first (by name or SKU), then to the catalog as in a
+    new order (BR-01). If any change can't be applied safely (unknown item, no quantity), the
+    draft is left as it was and the customer is told what to fix. A successful edit opens a
+    new draft id, so the buttons on the previous summary stop working.
+    """
+    draft = _open_draft_items(conv)
+    if not draft:
+        return OrchestrationOutcome(reply_text=NO_OPEN_DRAFT_REPLY, conversation_state=conv.state)
+    if not extraction.changes or extraction.confidence < get_settings().ai_min_confidence:
+        return OrchestrationOutcome(
+            reply_text=extraction.clarification_needed or UNCLEAR_CHANGE_REPLY,
+            conversation_state=conv.state,
+        )
+    if _draft_expired(conv.draft_payload, datetime.now(UTC)):
+        conv.state = ConversationState.IDLE.value
+        conv.draft_payload = {}
+        return OrchestrationOutcome(reply_text=DRAFT_EXPIRED_REPLY, conversation_state=conv.state)
+
+    quantities: dict[str, Decimal] = {i["sku"]: Decimal(str(i["quantity"])) for i in draft}
+    # Drafts saved before names were stored have SKUs only.
+    by_name = {str(i["name"]).strip().lower(): i["sku"] for i in draft if i.get("name")}
+    by_name.update({i["sku"].strip().lower(): i["sku"] for i in draft})
+    names = {i["sku"]: str(i.get("name") or i["sku"]) for i in draft}
+
+    unknown: list[str] = []
+    needs_qty: list[str] = []
+    not_in_order: list[str] = []
+    for change in extraction.changes:
+        sku = by_name.get(change.raw_item_name.strip().lower())
+        if sku is None:
+            item = await resolve_catalog_item(
+                db,
+                tenant_id=tenant.id,
+                raw_item_name=change.raw_item_name,
+                embedding_provider=embedding_provider,
+            )
+            if item is not None:
+                sku = item.sku
+                names.setdefault(sku, item.tally_item_name)
+        if change.action == DraftChangeAction.REMOVE:
+            if sku is None or sku not in quantities:
+                not_in_order.append(change.raw_item_name)
+            else:
+                del quantities[sku]
+            continue
+        if sku is None:
+            unknown.append(change.raw_item_name)
+        elif change.quantity is None:
+            needs_qty.append(names[sku])
+        elif change.action == DraftChangeAction.SET:
+            quantities[sku] = change.quantity
+        else:
+            quantities[sku] = quantities.get(sku, Decimal("0")) + change.quantity
+
+    if unknown or needs_qty:
+        problems = []
+        if unknown:
+            problems.append(f"I couldn't find {', '.join(unknown)} in our catalog.")
+        if needs_qty:
+            problems.append(f"How many {', '.join(needs_qty)} do you want?")
+        # Nothing applied: the draft and its buttons stay as they were.
+        return OrchestrationOutcome(
+            reply_text=" ".join(problems) + " Your order is unchanged.",
+            conversation_state=conv.state,
+        )
+    if not quantities:
+        conv.state = ConversationState.IDLE.value
+        conv.draft_payload = {}
+        return OrchestrationOutcome(
+            reply_text=ALL_ITEMS_REMOVED_REPLY, conversation_state=conv.state, show_menu=True
+        )
+
+    units = {i["sku"]: i.get("unit") for i in draft}
+    priced = await price_draft_items(
+        db,
+        tenant_id=tenant.id,
+        extracted_items=[
+            ExtractedLineItem(raw_item_name=sku, quantity=qty, unit=units.get(sku))
+            for sku, qty in quantities.items()
+        ],
+        embedding_provider=None,
+    )
+    if not priced.priced_items:
+        conv.state = ConversationState.IDLE.value
+        conv.draft_payload = {}
+        return OrchestrationOutcome(
+            reply_text=(
+                "None of the items in your order are available now. "
+                "Please send a new item list."
+            ),
+            conversation_state=conv.state,
+        )
+    prefix = "Updated order."
+    left_out = [
+        names.get(raw.removesuffix(" (price not available)"), raw)
+        for raw in priced.unmapped_items
+    ]
+    if left_out:
+        prefix += f"\nLeft out (no longer available): {', '.join(left_out)}"
+    if not_in_order:
+        prefix += f"\nNot in your order, so nothing removed: {', '.join(not_in_order)}"
+    return _summary_outcome(conv, priced, prefix=prefix)

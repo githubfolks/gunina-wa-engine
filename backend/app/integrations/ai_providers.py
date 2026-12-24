@@ -71,6 +71,7 @@ class OrderExtractionProvider(Protocol):
         *,
         catalog_context: list[str],
         conversation_state: str,
+        draft_items: list[str] | None = None,
     ) -> AIExtractionResult: ...
 
     async def extract_from_image(
@@ -95,8 +96,21 @@ EXTRACTION_RESPONSE_SCHEMA: dict[str, Any] = {
                 "price_inquiry",
                 "policy_inquiry",
                 "order_status",
+                "modify_order",
                 "unclear",
             ],
+        },
+        "changes": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "raw_item_name": {"type": "STRING"},
+                    "action": {"type": "STRING", "enum": ["set", "add", "remove"]},
+                    "quantity": {"type": "NUMBER"},
+                },
+                "required": ["raw_item_name", "action"],
+            },
         },
         "items": {
             "type": "ARRAY",
@@ -258,8 +272,10 @@ class GeminiExtractionAdapter:
         *,
         catalog_context: list[str],
         conversation_state: str,
+        draft_items: list[str] | None = None,
     ) -> AIExtractionResult:
         catalog_block = "\n".join(f"- {c}" for c in catalog_context) or "(none)"
+        draft_block = "\n".join(f"- {d}" for d in draft_items or []) or "(none)"
         prompt = (
             "You are a B2B Indian wholesale order extraction assistant. "
             "Extract the customer's intent and requested items with exact quantities. "
@@ -267,8 +283,17 @@ class GeminiExtractionAdapter:
             "If the customer says 'yes', 'confirm', 'haan', 'ok confirm' while conversation_state "
             "is awaiting_confirmation, return intent='confirm_order'. "
             "If the customer asks where their order is, when it will arrive, or about the "
-            "status of an order they already placed, return intent='order_status'.\n"
+            "status of an order they already placed, return intent='order_status'. "
+            "If conversation_state is awaiting_confirmation and the customer changes the "
+            "current draft (changes a quantity, removes an item or adds items, e.g. 'ghee 5 "
+            "kar do', 'oil hatao', '2 aur sugar', 'add 3 rice'), return intent='modify_order' "
+            "with one entry in changes per item: action 'set' with the new total quantity, "
+            "'add' with the extra quantity, or 'remove'. Leave quantity out if the customer "
+            "gave none. For an item already in current_draft, use its name exactly as listed "
+            "there. If the customer sends a complete new list instead, return "
+            "intent='place_order'.\n"
             f"conversation_state: {conversation_state}\n"
+            f"current_draft:\n{draft_block}\n"
             f"catalog_context:\n{catalog_block}\n"
             f"customer_message: {text}"
         )

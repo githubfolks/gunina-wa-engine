@@ -64,7 +64,8 @@ class StubExtractor:
         self.result = result
 
     async def extract_from_text(
-        self, text: str, *, catalog_context: list[str], conversation_state: str
+        self, text: str, *, catalog_context: list[str], conversation_state: str,
+        draft_items: list[str] | None = None,
     ) -> AIExtractionResult:
         return self.result
 
