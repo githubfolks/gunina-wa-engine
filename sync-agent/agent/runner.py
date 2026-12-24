@@ -1,13 +1,21 @@
 import asyncio
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 from agent.cloud_client import CloudSyncClient, CloudSyncError
 from agent.config import AgentSettings
 from agent.offline_queue import OfflineQueueStore
-from agent.tally_xml import TallyXMLClient, TallyXMLError
+from agent.tally_xml import TallyUnavailableError, TallyXMLClient, TallyXMLError
 
 logger = logging.getLogger(__name__)
+
+# The Cloud API accepts at most 1000 rows per inbound request; stay well under it.
+INBOUND_CHUNK_SIZE = 500
+
+
+def _chunk(rows: list[Any], size: int = INBOUND_CHUNK_SIZE) -> list[list[Any]]:
+    return [rows[i : i + size] for i in range(0, len(rows), size)]
 
 
 @dataclass
@@ -17,6 +25,7 @@ class SyncCycleReport:
     outbound_written: int = 0
     outbound_acked: int = 0
     outbound_failed: int = 0
+    inbound_batches_dropped: int = 0
 
 
 async def run_sync_cycle(
@@ -38,10 +47,14 @@ async def run_sync_cycle(
     try:
         stock_items = await tally.export_stock_items()
         if stock_items:
-            queue.enqueue_inbound_batch("catalog", {"items": stock_items})
+            queue.replace_inbound_snapshot(
+                "catalog", [{"items": chunk} for chunk in _chunk(stock_items)]
+            )
         debtors = await tally.export_debtors()
         if debtors:
-            queue.enqueue_inbound_batch("customers", {"customers": debtors})
+            queue.replace_inbound_snapshot(
+                "customers", [{"customers": chunk} for chunk in _chunk(debtors)]
+            )
     except TallyXMLError as exc:
         logger.warning("TallyPrime inbound export failed: %s", exc)
 
@@ -56,6 +69,12 @@ async def run_sync_cycle(
                 report.inbound_customers_synced += len(payload["customers"])
             queue.delete_inbound_batch(batch_id)
         except CloudSyncError as exc:
+            if exc.is_permanent:
+                # Retrying an invalid batch can never succeed and would block the queue forever.
+                logger.error("Dropping rejected inbound batch %s: %s", batch_id, exc)
+                queue.delete_inbound_batch(batch_id)
+                report.inbound_batches_dropped += 1
+                continue
             logger.warning("Failed to flush inbound batch %s: %s", batch_id, exc)
             break
 
@@ -68,9 +87,13 @@ async def run_sync_cycle(
         logger.warning("Failed to pull outbound orders: %s", exc)
 
     # 5. Process local outbound queue idempotently (never re-write already written vouchers!)
+    tally_unavailable = False
     for entry in queue.list_pending_outbound():
         order_ref = entry["order_reference"]
         state = entry["state"]
+
+        if state == "queued" and tally_unavailable:
+            continue  # keep queued; retry next cycle (still flush pending ACKs below)
 
         if state == "queued":
             try:
@@ -80,6 +103,11 @@ async def run_sync_cycle(
                 report.outbound_written += 1
                 state = "written_to_tally"
                 entry["tally_voucher_id"] = voucher_id
+            except TallyUnavailableError as exc:
+                # Tally closed / company not open: transient, never report as a failed order.
+                logger.warning("TallyPrime unavailable, will retry %s: %s", order_ref, exc)
+                tally_unavailable = True
+                continue
             except TallyXMLError as exc:
                 queue.mark_outbound_failed(order_ref, str(exc))
                 report.outbound_failed += 1

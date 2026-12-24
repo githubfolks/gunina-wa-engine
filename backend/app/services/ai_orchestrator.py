@@ -5,8 +5,10 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.phone import normalize_phone
 from app.core.security import decrypt_secret
 from app.integrations.ai_providers import (
     AIProviderError,
@@ -37,6 +39,7 @@ class OrchestrationOutcome:
     order_reference: str | None = None
     requires_credit_approval: bool = False
     escalated: bool = False
+    already_processed: bool = False
 
 
 def _format_confirmation_summary(priced: PricedDraftResult) -> str:
@@ -68,22 +71,33 @@ async def _get_or_create_conversation(
     tenant_id: uuid.UUID,
     customer: Customer,
 ) -> Conversation:
-    stmt = select(Conversation).where(
-        Conversation.tenant_id == tenant_id,
-        Conversation.customer_id == customer.id,
-    )
-    conv = (await db.execute(stmt)).scalar_one_or_none()
-    if conv is None:
-        conv = Conversation(
+    """Return the customer's single conversation row, locked for this transaction.
+
+    This lock is the per-customer serialization point: a concurrent message from the same
+    customer waits here until the first one commits, then sees its committed state.
+    """
+    await db.execute(
+        pg_insert(Conversation)
+        .values(
+            id=uuid.uuid4(),
             tenant_id=tenant_id,
             customer_id=customer.id,
             wa_thread_id=customer.whatsapp_phone,
             state=ConversationState.IDLE.value,
             draft_payload={},
         )
-        db.add(conv)
-        await db.flush()
-    return conv
+        .on_conflict_do_nothing(constraint="uq_conversations_tenant_customer")
+    )
+    stmt = (
+        select(Conversation)
+        .where(
+            Conversation.tenant_id == tenant_id,
+            Conversation.customer_id == customer.id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return (await db.execute(stmt)).scalar_one()
 
 
 async def process_ready_webhook_event(
@@ -96,12 +110,30 @@ async def process_ready_webhook_event(
     storage: MediaStorage | None = None,
     wa_client: MetaWhatsAppClient | None = None,
 ) -> OrchestrationOutcome:
-    """Execute Layer 2 multimodal parsing, RAG grounding, and deterministic order transitions."""
+    """Execute Layer 2 multimodal parsing, RAG grounding, and deterministic order transitions.
+
+    Safe to run more than once for the same event and concurrently for the same customer:
+    the event row lock + ``processed`` check make re-runs no-ops, and the lock on the
+    customer's single conversation row serializes their messages so drafts, confirmations
+    and credit checks cannot race. All state changes for one event commit in one transaction.
+    """
     event = (
-        await db.execute(select(WebhookEvent).where(WebhookEvent.id == webhook_event_id))
+        await db.execute(
+            select(WebhookEvent)
+            .where(WebhookEvent.id == webhook_event_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     ).scalar_one_or_none()
     if event is None:
         raise LookupError(f"WebhookEvent not found: {webhook_event_id}")
+    if event.processing_status == "processed":
+        await db.commit()  # nothing pending; ends the transaction and releases the row lock
+        return OrchestrationOutcome(
+            reply_text="",
+            conversation_state="already_processed",
+            already_processed=True,
+        )
 
     tenant = (
         await db.execute(select(Tenant).where(Tenant.id == event.tenant_id))
@@ -109,10 +141,12 @@ async def process_ready_webhook_event(
 
     customer = (
         await db.execute(
-            select(Customer).where(
+            select(Customer)
+            .where(
                 Customer.tenant_id == tenant.id,
-                Customer.whatsapp_phone == event.sender_phone,
+                Customer.whatsapp_phone == normalize_phone(event.sender_phone),
             )
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
 

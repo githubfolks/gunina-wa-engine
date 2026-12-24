@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.phone import normalize_phone
 from app.models.audit import AuditLog, SyncDirection, SyncLog
 from app.models.catalog import CatalogItem, Customer
 from app.models.order import ErpSyncStatus, Invoice, Order, OrderItem, OrderStatus
@@ -22,6 +23,23 @@ from app.schemas.sync import (
     OutboundOrderPayload,
 )
 from app.services.media_storage import MediaStorage, get_media_storage
+
+# Orders that are approved and live. Fulfilment (packed/dispatched/...) can run ahead of the
+# TallyPrime write-back, so the outbound queue is driven by erp_sync_status, not order status.
+WRITEBACK_ELIGIBLE_STATUSES = (
+    OrderStatus.CONFIRMED.value,
+    OrderStatus.PACKED.value,
+    OrderStatus.DISPATCHED.value,
+    OrderStatus.DELIVERED.value,
+)
+WRITEBACK_BLOCKED_STATUSES = frozenset(
+    {
+        OrderStatus.DRAFT.value,
+        OrderStatus.PENDING_APPROVAL.value,
+        OrderStatus.REJECTED.value,
+        OrderStatus.CANCELLED.value,
+    }
+)
 
 
 async def sync_inbound_catalog(
@@ -93,14 +111,21 @@ async def sync_inbound_customers(
     started = datetime.now(UTC)
     now = datetime.now(UTC)
     processed = 0
+    failed = 0
+    errors: list[str] = []
 
     for cust in customers:
+        phone = normalize_phone(cust.whatsapp_phone)
+        if len(phone) < 8:
+            failed += 1
+            errors.append(f"Invalid phone for customer {cust.name.strip()}")
+            continue
         stmt = (
             pg_insert(Customer)
             .values(
                 id=uuid.uuid4(),
                 tenant_id=agent.tenant_id,
-                whatsapp_phone=cust.whatsapp_phone.strip(),
+                whatsapp_phone=phone,
                 name=cust.name.strip(),
                 tally_ledger_guid=cust.tally_ledger_guid,
                 tally_ledger_name=cust.tally_ledger_name or cust.name.strip(),
@@ -131,14 +156,15 @@ async def sync_inbound_customers(
             agent_id=agent.id,
             direction=SyncDirection.INBOUND.value,
             records_processed=processed,
-            records_failed=0,
-            status="success",
+            records_failed=failed,
+            status="partial" if failed and processed else ("failed" if failed else "success"),
+            error_summary="; ".join(errors) if errors else None,
             started_at=started,
             finished_at=now,
         )
     )
     await db.commit()
-    return InboundSyncSummary(processed=processed, failed=0)
+    return InboundSyncSummary(processed=processed, failed=failed, errors=errors)
 
 
 async def sync_inbound_invoices(
@@ -159,7 +185,7 @@ async def sync_inbound_invoices(
             await db.execute(
                 select(Customer).where(
                     Customer.tenant_id == agent.tenant_id,
-                    Customer.whatsapp_phone == inv.customer_whatsapp_phone.strip(),
+                    Customer.whatsapp_phone == normalize_phone(inv.customer_whatsapp_phone),
                 )
             )
         ).scalar_one_or_none()
@@ -228,13 +254,13 @@ async def fetch_queued_outbound_orders(
     agent: SyncAgent,
     limit: int = 50,
 ) -> list[OutboundOrderPayload]:
-    """Strictly return only CONFIRMED + QUEUED orders for this tenant (never pending_approval)."""
+    """Return approved orders queued for TallyPrime write-back (never pending_approval)."""
     stmt = (
         select(Order, Customer)
         .join(Customer, Customer.id == Order.customer_id)
         .where(
             Order.tenant_id == agent.tenant_id,
-            Order.status == OrderStatus.CONFIRMED.value,
+            Order.status.in_(WRITEBACK_ELIGIBLE_STATUSES),
             Order.erp_sync_status == ErpSyncStatus.QUEUED.value,
         )
         .order_by(Order.created_at.asc())
@@ -293,19 +319,22 @@ async def ack_outbound_order(
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
-    if order.status == OrderStatus.PENDING_APPROVAL.value:
+    if order.status in WRITEBACK_BLOCKED_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Pending-approval orders cannot be written back to TallyPrime",
+            detail=f"Orders in status {order.status} cannot be written back to TallyPrime",
         )
 
-    # Idempotent replay check: already synced with same voucher ID
-    if (
-        payload.status == "synced"
-        and order.erp_sync_status == ErpSyncStatus.SYNCED.value
-        and (not payload.tally_voucher_id or order.tally_voucher_id == payload.tally_voucher_id)
-    ):
-        return order
+    if order.erp_sync_status == ErpSyncStatus.SYNCED.value:
+        if payload.status == "failed":
+            # A stale failure report must never overwrite a recorded successful write-back.
+            return order
+        if payload.tally_voucher_id and order.tally_voucher_id != payload.tally_voucher_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order is already synced with a different TallyPrime voucher",
+            )
+        return order  # idempotent replay
 
     now = datetime.now(UTC)
     before = {"status": order.status, "erp_sync_status": order.erp_sync_status}
@@ -317,7 +346,9 @@ async def ack_outbound_order(
                 detail="tally_voucher_id is required when status is synced",
             )
         order.erp_sync_status = ErpSyncStatus.SYNCED.value
-        order.status = OrderStatus.SYNCED_TO_TALLY.value
+        if order.status == OrderStatus.CONFIRMED.value:
+            # Don't move an order that is already packed/dispatched back to synced_to_tally.
+            order.status = OrderStatus.SYNCED_TO_TALLY.value
         order.tally_voucher_id = payload.tally_voucher_id.strip()
         sync_status = "success"
         records_ok, records_fail = 1, 0
