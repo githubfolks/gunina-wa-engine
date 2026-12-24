@@ -1,5 +1,5 @@
-# Production-style stack: Postgres (pgvector), Redis, a one-off migration job, the API and
-# the ARQ worker. Secrets come from .env (see .env.example); nothing but the API is published,
+# Production-style stack: Postgres (pgvector), Redis, a one-off migration job, the API,
+# the ARQ worker and the admin console (nginx, which also proxies /api to the API). Secrets come from .env (see .env.example); nothing but the API is published,
 # and only on localhost: put a TLS reverse proxy (Caddy, nginx, a cloud LB) in front of it.
 #
 #   docker compose up -d --build
@@ -18,6 +18,9 @@ x-backend: &backend
     RATE_LIMIT_BACKEND: redis
     MEDIA_STORAGE_BACKEND: local
     MEDIA_LOCAL_DIR: /app/storage/media
+    # Only nginx (admin, fixed address below) may set X-Forwarded-For, so rate limits see
+    # real client IPs instead of one shared proxy address, and nobody else can spoof them.
+    TRUSTED_PROXIES: '["10.89.47.11"]'
   volumes:
     # Shared so files the worker downloads can be served by the API.
     - media:/app/storage/media
@@ -74,6 +77,20 @@ services:
       timeout: 5s
       retries: 5
 
+  admin:
+    build:
+      context: ./admin-web
+    image: gunina-admin-web:latest
+    restart: unless-stopped
+    networks:
+      default:
+        ipv4_address: 10.89.47.11
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+
   worker:
     <<: *backend
     command: ["arq", "app.workers.arq_worker.WorkerSettings"]
@@ -83,7 +100,33 @@ services:
       redis:
         condition: service_healthy
 
+  # Optional TLS front door: DOMAIN=admin.example.com docker compose --profile tls up -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    networks:
+      default:
+        ipv4_address: 10.89.47.10  # nginx trusts X-Forwarded-For from this address only
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+    depends_on:
+      - admin
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.89.47.0/24
+
 volumes:
+  caddydata:
   pgdata:
   redisdata:
   media:

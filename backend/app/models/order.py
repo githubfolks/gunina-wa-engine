@@ -97,6 +97,8 @@ class WebhookEvent(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base)
     media_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     media_mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     media_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Id of the button or list row the customer tapped (message_type "interactive").
+    interactive_reply_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     signature_valid: Mapped[bool] = mapped_column(Boolean, nullable=False)
     processing_status: Mapped[str] = mapped_column(String(32), nullable=False, default="received")
@@ -145,6 +147,17 @@ class Order(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # First time a synced Tally invoice referenced this order.
     invoiced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    cancel_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Cancelled in Gunina but its Sales Order exists in Tally: staff must cancel it there.
+    tally_cancel_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
 
 class OrderItem(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
@@ -237,3 +250,9 @@ class Invoice(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     # Null until a PDF is supplied (Tally's XML interface syncs data, not PDFs).
     pdf_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # {"lines": [{name, quantity, rate, amount}], "charges": [{name, amount}]} from Tally,
+    # for the generated bill copy. Null for invoices synced before lines were sent.
+    # none_as_null: None must be SQL NULL so a re-sync without lines keeps the stored ones.
+    details: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )

@@ -35,6 +35,23 @@ class InboundCustomerBatchRequest(BaseModel):
     customers: list[InboundCustomerPayload] = Field(..., min_length=1, max_length=1000)
 
 
+class InboundInvoiceLine(BaseModel):
+    """An item line as Tally shows it (quantity and rate are Tally's text, e.g. "2 TIN",
+    "600.00/TIN")."""
+
+    name: str = Field(..., min_length=1, max_length=255)
+    quantity: str = Field(default="", max_length=64)
+    rate: str = Field(default="", max_length=64)
+    amount: Decimal
+
+
+class InboundInvoiceCharge(BaseModel):
+    """Any other ledger line (GST, freight, discount, round-off); negative reduces the bill."""
+
+    name: str = Field(..., min_length=1, max_length=255)
+    amount: Decimal
+
+
 class InboundInvoicePayload(BaseModel):
     """A Tally sales invoice. The customer is matched by ledger name (or phone); the
     invoice is linked to every Gunina order whose reference it carries."""
@@ -48,6 +65,9 @@ class InboundInvoicePayload(BaseModel):
     customer_whatsapp_phone: str | None = Field(default=None, min_length=8, max_length=32)
     order_references: list[str] = Field(default_factory=list, max_length=50)
     order_reference: str | None = Field(default=None, max_length=64)  # legacy single ref
+    # Item and charge lines, used to generate a bill copy PDF for customers.
+    lines: list[InboundInvoiceLine] = Field(default_factory=list, max_length=500)
+    charges: list[InboundInvoiceCharge] = Field(default_factory=list, max_length=50)
     # Optional: Tally's XML interface cannot render PDFs. ~10 MB once decoded.
     pdf_base64: str | None = Field(default=None, min_length=10, max_length=14_000_000)
 

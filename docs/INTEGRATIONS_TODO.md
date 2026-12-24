@@ -23,16 +23,17 @@ Per client:
       `whatsapp_business_messaging` and `whatsapp_business_management`. Temporary 24-hour tokens
       will stop the bot overnight.
 - [ ] **[setup]** Choose a webhook **verify token** and copy the app's **App secret**.
-- [ ] **[setup]** Save all four with `PUT /api/v1/admin/whatsapp-config` (stored encrypted).
+- [ ] **[setup]** Save all four in the admin console (*WhatsApp → Connection*; stored encrypted).
 - [ ] **[setup]** In the Meta app, set the webhook callback URL to
       `https://<api-domain>/api/v1/webhooks/whatsapp/<tenant_slug>`, verify it, and subscribe
       to the **messages** field.
 - [ ] **[setup]** Create and get approval for the order-update template
       (see [WHATSAPP_ORDER_UPDATE_TEMPLATE.md](WHATSAPP_ORDER_UPDATE_TEMPLATE.md)), then save it
-      with `PUT /api/v1/admin/whatsapp-templates`. Without it, updates sent more than 24h after
+      in the admin console (*WhatsApp → Order update template*). Without it, updates sent more than 24h after
       the customer's last message are skipped (and logged).
-- [ ] **[verify]** End to end with a real phone: text, voice note, image, YES confirmation,
-      approval message after 24h (template path).
+- [ ] **[verify]** End to end with a real phone: text, voice note, image, Confirm / Edit /
+      Cancel buttons and the menu (Android and iPhone), credit approval, a bill PDF arriving,
+      and the approval message after 24h (template path).
 
 ## 2. Google Gemini (order extraction and catalog search)
 
@@ -44,8 +45,9 @@ Per client:
 - [ ] **[setup]** Raise rate limits / quota for expected message volume; set a billing alert.
 - [ ] **[verify]** After the first catalog sync, check that embeddings are filled for every item.
       Without them only exact SKU or name matches work, so most typed orders can't be matched.
-- [ ] **[verify]** Extraction accuracy on real Hindi / Hinglish / regional order messages;
-      tune `AI_MIN_CONFIDENCE` if needed.
+- [ ] **[verify]** Extraction accuracy on real Hindi / Hinglish / regional order messages,
+      including draft edits ("ghee 5 kar do"), balance and bill questions and the `language`
+      field used for Hinglish replies; tune `AI_MIN_CONFIDENCE` if needed.
 
 ## 3. Sarvam AI (voice notes to text)
 
@@ -77,19 +79,22 @@ Per client:
       when a container is replaced and can't be shared by several API/worker instances.
 - [ ] **[setup]** Create the bucket (private), credentials, and a retention / lifecycle rule for
       voice notes and images.
-- [ ] **[build]** Invoice PDFs: decide the source (Tally print to PDF on the client PC, or a
-      PDF generated in the cloud from synced invoice data). The cloud already accepts
-      `pdf_base64`; nothing produces it yet.
+- [x] **[build]** Invoice PDFs: the cloud generates a "bill copy" from the item and charge
+      lines the sync agent sends (`backend/app/services/bill_pdf.py`). An uploaded PDF
+      (`pdf_base64`) still takes priority.
 
 ## 6. TallyPrime (via the sync agent)
 
 Per client (see [TALLY_SYNC_AGENT_SETUP.md](TALLY_SYNC_AGENT_SETUP.md)):
 - [ ] **[setup]** Turn on Tally's connectivity server (port 9000) and Order Processing.
 - [ ] **[setup]** Mobile numbers, credit limits and standard selling rates in Tally masters.
-- [ ] **[setup]** Provision an agent token and install the Windows service.
+- [ ] **[setup]** Provision an agent token and install the Windows service. Use the current
+      agent: it sends the invoice lines that bill copies are built from.
 - [ ] **[verify]** **Sales invoice export against a live TallyPrime**: the date range and the
       "sales, not cancelled" filter have only been tested with sample XML.
 - [ ] **[verify]** Sales Order import on the client's TallyPrime release (GST, godown, units).
+- [ ] **[verify]** Bill copies against Tally's printout for a few real bills (one with a
+      discount, one with freight): item lines, charges and total.
 - [ ] **[build]** Items and customers deleted in Tally are not deactivated in Gunina.
 
 ## 7. Infrastructure services
@@ -104,8 +109,10 @@ Per client (see [TALLY_SYNC_AGENT_SETUP.md](TALLY_SYNC_AGENT_SETUP.md)):
 - [ ] **[setup]** Public HTTPS domain for the API (Meta webhooks require HTTPS); set
       `TRUSTED_PROXIES` to the load balancer's addresses so rate limits see real client IPs.
 - [ ] **[setup]** Mobile build: set `EXPO_PUBLIC_API_BASE_URL` to the production API.
-- [ ] **[build]** Monitoring and alerts: error tracking (e.g. Sentry) and uptime checks on the
-      API, worker and `GET /api/v1/admin/health-summary`.
+- [x] **[build]** Error tracking: optional Sentry for the API and worker (`SENTRY_DSN`; no
+      request bodies, headers, query strings or local variables are sent).
+- [ ] **[setup]** Create the Sentry project and set `SENTRY_DSN`; add an external uptime check
+      on `https://<domain>/health` and alerts on `GET /api/v1/admin/health-summary`.
 
 ## Suggested order
 

@@ -11,11 +11,22 @@ from app.models.audit import AuditLog
 from app.models.catalog import Customer
 from app.models.order import ErpSyncStatus, Order, Task
 from app.models.tenant import User
-from app.schemas.order import OrderRead, TaskActionRequest, TaskDecisionResponse, TaskRead
+from app.schemas.order import (
+    OrderCancelRequest,
+    OrderRead,
+    TaskActionRequest,
+    TaskDecisionResponse,
+    TaskRead,
+)
 from app.services.customer_updates import send_order_update
 from app.services.dealer_scope import dealer_customer_ids, is_dealer
 from app.services.notification_service import notify_dispatch_task
-from app.services.order_engine import approve_credit_task, reject_credit_task
+from app.services.order_engine import (
+    approve_credit_task,
+    cancel_order,
+    mark_tally_cancel_done,
+    reject_credit_task,
+)
 from app.services.push_service import PushProvider, get_push_provider
 
 router = APIRouter(tags=["orders-and-tasks"])
@@ -91,10 +102,7 @@ async def approve_task(
         db,
         wa_client,
         order=order,
-        text=(
-            f"Good news: your order {order.order_reference} (Rs.{order.total_amount} "
-            "+ GST as applicable) has been approved and will be dispatched soon."
-        ),
+        text_key="update_approved",
         template_status="approved and will be dispatched soon",
     )
     return response
@@ -122,10 +130,7 @@ async def reject_task(
         db,
         wa_client,
         order=order,
-        text=(
-            f"Sorry, your order {order.order_reference} could not be approved on credit. "
-            "Our team will contact you to discuss it."
-        ),
+        text_key="update_rejected",
         template_status="could not be approved; our team will contact you",
     )
     return response
@@ -134,11 +139,16 @@ async def reject_task(
 @router.get("/orders", response_model=list[OrderRead])
 async def list_orders(
     order_status: str | None = Query(default=None, alias="status"),
+    tally_cancel_required: bool | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     page: Page = Depends(get_page),
 ) -> list[OrderRead]:
-    stmt = select(Order).where(Order.tenant_id == current_user.tenant_id)
+    stmt = (
+        select(Order, Customer.name)
+        .join(Customer, Customer.id == Order.customer_id)
+        .where(Order.tenant_id == current_user.tenant_id)
+    )
     if is_dealer(current_user):
         customer_ids = await dealer_customer_ids(db, current_user)
         if not customer_ids:
@@ -146,9 +156,48 @@ async def list_orders(
         stmt = stmt.where(Order.customer_id.in_(customer_ids))
     if order_status:
         stmt = stmt.where(Order.status == order_status)
+    if tally_cancel_required is not None:
+        stmt = stmt.where(Order.tally_cancel_required.is_(tally_cancel_required))
     stmt = page.apply(stmt.order_by(Order.created_at.desc()), Order.id)
-    orders = (await db.execute(stmt)).scalars().all()
-    return [OrderRead.model_validate(o) for o in orders]
+    rows = (await db.execute(stmt)).all()
+    return [
+        OrderRead.model_validate(o).model_copy(update={"customer_name": name})
+        for o, name in rows
+    ]
+
+
+@router.post("/orders/{order_id}/cancel", response_model=OrderRead)
+async def cancel_order_endpoint(
+    order_id: uuid.UUID,
+    payload: OrderCancelRequest,
+    current_approver: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+    wa_client: MetaWhatsAppClient = Depends(get_whatsapp_client),
+) -> OrderRead:
+    """Cancel an order (admin or manager). The customer is told on WhatsApp."""
+    order = await cancel_order(
+        db, actor=current_approver, order_id=order_id, reason=payload.reason.strip()
+    )
+    response = OrderRead.model_validate(order)
+    await send_order_update(
+        db,
+        wa_client,
+        order=order,
+        text_key="update_cancelled",
+        template_status="cancelled",
+    )
+    return response
+
+
+@router.post("/orders/{order_id}/tally-cancel-done", response_model=OrderRead)
+async def confirm_tally_cancellation(
+    order_id: uuid.UUID,
+    current_approver: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+) -> OrderRead:
+    """Staff have cancelled the order's Sales Order in Tally."""
+    order = await mark_tally_cancel_done(db, actor=current_approver, order_id=order_id)
+    return OrderRead.model_validate(order)
 
 
 @router.post("/orders/{order_id}/erp-requeue", response_model=OrderRead)

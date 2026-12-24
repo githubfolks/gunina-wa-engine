@@ -39,6 +39,18 @@ in the Gunina app.
 | NSSM | Download from nssm.cc and put `nssm.exe` in a folder on PATH, e.g. `C:\Windows`. |
 | Agent token | From the Gunina team (step 4). |
 
+### Tally in the cloud
+
+The agent has to run where it can reach TallyPrime's port 9000: on the Tally machine or on its
+network. It only makes outgoing HTTPS connections to Gunina, so nothing needs to reach in.
+Before onboarding a client who uses Tally in the cloud, find out which kind they have:
+
+| Tally setup | Supported? |
+|---|---|
+| Tally installed on a cloud Windows server or remote desktop from a hosting provider | **Yes**, if the agent can be installed on that server (or a machine on its network). Some providers lock servers down: ask them first. Then follow this guide as for an office PC. |
+| TallyPrime on AWS (Tally's own AWS hosting) | **Not verified yet.** Ask Tally or the client's Tally partner whether a customer's Windows service can run on the hosted machine and reach TallyPrime's HTTP port 9000. |
+| TallyPrime Cloud Access (Tally's managed service) | **Not supported today.** Tally states that syncing with local applications is not currently available on Cloud Access. Tell the Gunina team: this needs a different connection (see [Known limitations](#known-limitations)). |
+
 ## Step 1 – Turn on Tally's connectivity server
 
 1. In TallyPrime press **F1 (Help) → Settings → Connectivity**.
@@ -105,24 +117,17 @@ Gunina recognises a WhatsApp customer by mobile number, so for each customer led
   valid mobile or phone number are skipped;
 - set the **credit limit**. Today a blank or zero limit means **every** WhatsApp order from
   that customer needs manager approval in the app;
-- give each customer its own number. Two ledgers with the same number are merged into one
-  Gunina customer, and their balances and limits overwrite each other.
+- give each customer its own number. If a second ledger uses a number that already belongs to
+  another ledger, Gunina skips it and the sync log says which ledger to fix.
 
 ## Step 4 – Create the agent token (Gunina team)
 
-An admin of the client's Gunina account creates the token:
+An admin of the client's Gunina account creates the token in the admin console:
+**Tally sync → New agent token**, named after the PC (e.g. `accounts-pc`).
 
-```http
-POST /api/v1/admin/sync-agents
-Authorization: Bearer <admin access token>
-Content-Type: application/json
-
-{"device_name": "Office Tally PC", "tally_version": "TallyPrime 5.0"}
-```
-
-The response contains `device_token`. **It is shown only once.** Send it to the client by a
-secure channel. If it is lost or leaked, revoke the agent
-(`POST /api/v1/admin/sync-agents/{agent_id}/revoke`) and create a new one.
+The token is **shown only once**. Send it to the client by a secure channel. If it is lost or
+leaked, click **Revoke** on that agent and create a new one. (API: `POST /api/v1/admin/sync-agents`
+and `POST /api/v1/admin/sync-agents/{agent_id}/revoke`.)
 
 ## Step 5 – Install the agent files
 
@@ -204,11 +209,11 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
 | Log shows `TallyPrime unavailable` | Tally closed, company not open, or connectivity server off (step 1). Orders wait and retry automatically. |
 | Items have price 0 / "price not available" on WhatsApp | No standard selling rate in force for that item (step 3). Rates dated in the future don't count yet. |
 | Customer gets "number not linked to a registered account" | Ledger has no mobile number, isn't under Sundry Debtors, or the number differs from the one on WhatsApp. |
-| Order shows **failed** write-back in Gunina | Tally rejected the voucher: usually Order Processing off (step 2), wrong godown name, or the item/ledger was renamed. Fix it, then requeue the order from Gunina (`POST /api/v1/orders/{id}/erp-requeue`). |
+| Order shows **failed** write-back in Gunina | Tally rejected the voucher: usually Order Processing off (step 2), wrong godown name, or the item/ledger was renamed. Fix it, then click **Requeue** on the order in the admin console (*Orders → Failed in Tally*). |
 | Order marked failed with "outcome unknown" | The connection dropped while Tally was saving it. **Check Tally for the voucher before requeueing**, or it may be created twice. |
 | Admins got "Tally sync agent offline" | PC off or asleep, service stopped, or no internet. Check *Services → GuninaTallySyncAgent* and the log files. |
 | Invoice missing from the app | It is older than `INVOICE_LOOKBACK_DAYS`, the party ledger isn't a customer in Gunina (check the sync log for "Customer not found"), or two Gunina customers share that ledger name. Cancelled invoices are skipped. |
-| Customer is held for credit approval although Tally shows room | An order already in Tally still counts until its invoice syncs **and** the next customer sync brings the new balance (one cycle later). Invoice against the Sales Order, or lower the window in `PUT /api/v1/admin/credit-settings`. |
+| Customer is held for credit approval although Tally shows room | An order already in Tally still counts until its invoice syncs **and** the next customer sync brings the new balance (one cycle later). Invoice against the Sales Order, or lower the window in the admin console (*Tally sync → Credit exposure*). |
 | Service won't start | Check `logs\stderr.log`. Common causes: missing or mistyped `.env` value, or the token was revoked. |
 
 ## Known limitations
@@ -218,10 +223,15 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
   PDF if one is supplied later.
 - **Credit exposure** is the Tally outstanding balance plus every Gunina order Tally doesn't
   count yet: an order counts until its invoice has synced and a later customer sync includes it,
-  or until it is 30 days old (change with `PUT /api/v1/admin/credit-settings`,
+  or until it is 30 days old (change it in the admin console under *Tally sync → Credit exposure*,
   `exposure_max_days` 1–365). Orders that never reached Tally always count.
 - **Partial or cancelled invoices:** one invoice against an order takes the whole order out of
   the count, even if it covers only part of it. Cancelling an invoice in Tally after it synced
   does not put the order back.
 - **Items or customers deleted in Tally** stay active (and orderable) in Gunina. Tell the Gunina
   team so they can remove them.
+- **TallyPrime Cloud Access** (and possibly TallyPrime on AWS) can't be connected yet, because
+  the agent can't be installed next to Tally there. A remote connection to Tally (a tunnel with
+  an authenticating gateway in front of it) is planned only if a client needs it. Tally on a
+  hosting provider's Windows server works if the agent can be installed on it (see
+  [Tally in the cloud](#tally-in-the-cloud)).

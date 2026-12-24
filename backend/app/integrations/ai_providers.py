@@ -71,6 +71,7 @@ class OrderExtractionProvider(Protocol):
         *,
         catalog_context: list[str],
         conversation_state: str,
+        draft_items: list[str] | None = None,
     ) -> AIExtractionResult: ...
 
     async def extract_from_image(
@@ -94,8 +95,24 @@ EXTRACTION_RESPONSE_SCHEMA: dict[str, Any] = {
                 "cancel_order",
                 "price_inquiry",
                 "policy_inquiry",
+                "order_status",
+                "modify_order",
+                "balance_inquiry",
+                "invoice_request",
                 "unclear",
             ],
+        },
+        "changes": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "raw_item_name": {"type": "STRING"},
+                    "action": {"type": "STRING", "enum": ["set", "add", "remove"]},
+                    "quantity": {"type": "NUMBER"},
+                },
+                "required": ["raw_item_name", "action"],
+            },
         },
         "items": {
             "type": "ARRAY",
@@ -112,6 +129,7 @@ EXTRACTION_RESPONSE_SCHEMA: dict[str, Any] = {
         "query_text": {"type": "STRING"},
         "confidence": {"type": "NUMBER"},
         "clarification_needed": {"type": "STRING"},
+        "language": {"type": "STRING", "enum": ["en", "hi", "unknown"]},
     },
     "required": ["intent", "items", "confidence"],
 }
@@ -257,15 +275,38 @@ class GeminiExtractionAdapter:
         *,
         catalog_context: list[str],
         conversation_state: str,
+        draft_items: list[str] | None = None,
     ) -> AIExtractionResult:
         catalog_block = "\n".join(f"- {c}" for c in catalog_context) or "(none)"
+        draft_block = "\n".join(f"- {d}" for d in draft_items or []) or "(none)"
         prompt = (
             "You are a B2B Indian wholesale order extraction assistant. "
             "Extract the customer's intent and requested items with exact quantities. "
             "Never invent prices, discounts, or SKUs not present in the catalog context. "
             "If the customer says 'yes', 'confirm', 'haan', 'ok confirm' while conversation_state "
-            "is awaiting_confirmation, return intent='confirm_order'.\n"
+            "is awaiting_confirmation, return intent='confirm_order'. "
+            "If the customer asks where their order is, when it will arrive, or about the "
+            "status of an order they already placed, return intent='order_status'. "
+            "If the customer asks how much they owe, their outstanding, dues or ledger balance "
+            "(e.g. 'kitna baaki hai', 'mera hisaab'), return intent='balance_inquiry'. "
+            "If the customer asks for a bill or invoice (e.g. 'last bill bhejo', 'invoice "
+            "chahiye'), return intent='invoice_request' and put a bill number they mention in "
+            "query_text. "
+            "Set language to 'hi' if the customer writes or speaks Hindi or Hinglish (Hindi in "
+            "Devanagari or in English letters), 'en' for English, or 'unknown' if the message "
+            "is only item names and numbers or a short word like ok, yes or confirm. "
+            "Write clarification_needed in Hinglish (Hindi in "
+            "English letters) when language is 'hi', otherwise in English. "
+            "If conversation_state is awaiting_confirmation and the customer changes the "
+            "current draft (changes a quantity, removes an item or adds items, e.g. 'ghee 5 "
+            "kar do', 'oil hatao', '2 aur sugar', 'add 3 rice'), return intent='modify_order' "
+            "with one entry in changes per item: action 'set' with the new total quantity, "
+            "'add' with the extra quantity, or 'remove'. Leave quantity out if the customer "
+            "gave none. For an item already in current_draft, use its name exactly as listed "
+            "there. If the customer sends a complete new list instead, return "
+            "intent='place_order'.\n"
             f"conversation_state: {conversation_state}\n"
+            f"current_draft:\n{draft_block}\n"
             f"catalog_context:\n{catalog_block}\n"
             f"customer_message: {text}"
         )
@@ -284,7 +325,11 @@ class GeminiExtractionAdapter:
             "You are a B2B Indian wholesale order slip OCR & extraction assistant. "
             "Read the handwritten or printed order list image and extract item names, "
             "quantities, and units. Never invent prices or unreadable items; if illegible, "
-            "set intent='unclear' and explain in clarification_needed.\n"
+            "set intent='unclear' and explain in clarification_needed. "
+            "Set language to 'hi' if the caption or list is in Hindi or Hinglish (Hindi in "
+            "Devanagari or in English letters), 'en' for English, or 'unknown' if it is only "
+            "item names and numbers. Write clarification_needed in Hinglish (Hindi in "
+            "English letters) when language is 'hi', otherwise in English.\n"
             f"caption: {caption or '(none)'}\n"
             f"catalog_context:\n{catalog_block}"
         )

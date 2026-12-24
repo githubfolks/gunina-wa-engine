@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel
 from sqlalchemy import String, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,10 +36,12 @@ from app.schemas.mobile import (
     InvoiceDownloadLink,
     InvoiceRead,
     RegisterDeviceTokenRequest,
+    SetReplyLanguageRequest,
     TaskStatusUpdateRequest,
     TenantBrandingResponse,
 )
 from app.schemas.order import TaskRead
+from app.services.bill_pdf import invoice_pdf_bytes
 from app.services.dealer_scope import dealer_customer_ids, is_dealer
 from app.services.media_storage import MediaStorage, get_media_storage
 
@@ -132,6 +135,31 @@ async def list_customers(
     return [CustomerLedgerRead.model_validate(c) for c in customers]
 
 
+class SalesRepOption(BaseModel):
+    id: uuid.UUID
+    full_name: str
+
+
+@router.get("/sales-reps", response_model=list[SalesRepOption])
+async def list_sales_reps(
+    current_user: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+) -> list[SalesRepOption]:
+    """Active sales reps a customer can be assigned to (admins and managers)."""
+    reps = (
+        await db.execute(
+            select(User.id, User.full_name)
+            .where(
+                User.tenant_id == current_user.tenant_id,
+                User.role == UserRole.SALES_REP.value,
+                User.is_active.is_(True),
+            )
+            .order_by(User.full_name)
+        )
+    ).all()
+    return [SalesRepOption(id=r.id, full_name=r.full_name) for r in reps]
+
+
 @router.put("/customers/{customer_id}/sales-rep", response_model=CustomerLedgerRead)
 async def assign_sales_rep(
     customer_id: uuid.UUID,
@@ -191,6 +219,49 @@ async def assign_sales_rep(
             after_state={
                 "assigned_sales_rep_id": str(payload.sales_rep_id) if payload.sales_rep_id else None
             },
+        )
+    )
+    await db.commit()
+    await db.refresh(customer)
+    return CustomerLedgerRead.model_validate(customer)
+
+
+@router.put("/customers/{customer_id}/reply-language", response_model=CustomerLedgerRead)
+async def set_reply_language(
+    customer_id: uuid.UUID,
+    payload: SetReplyLanguageRequest,
+    current_user: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+) -> CustomerLedgerRead:
+    """Set the language the WhatsApp bot replies in ("en", or "hi" for Hinglish). Null hands
+    it back to automatic detection from the customer's messages."""
+    customer = (
+        await db.execute(
+            select(Customer)
+            .where(Customer.id == customer_id, Customer.tenant_id == current_user.tenant_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if customer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    before = {"reply_language": customer.reply_language,
+              "reply_language_source": customer.reply_language_source}
+    if payload.reply_language is None:
+        customer.reply_language_source = "auto" if customer.reply_language else None
+    else:
+        customer.reply_language = payload.reply_language
+        customer.reply_language_source = "staff"
+    db.add(
+        AuditLog(
+            tenant_id=current_user.tenant_id,
+            actor_type="user",
+            actor_id=str(current_user.id),
+            action="customer.reply_language_set",
+            entity_type="customer",
+            entity_id=str(customer.id),
+            before_state=before,
+            after_state={"reply_language": customer.reply_language,
+                         "reply_language_source": customer.reply_language_source},
         )
     )
     await db.commit()
@@ -274,7 +345,7 @@ async def create_invoice_download_link(
 ) -> InvoiceDownloadLink:
     """Return a short-lived link the app can open in the system browser / PDF viewer."""
     inv = await _get_visible_invoice(db, current_user, invoice_id)
-    if not inv.pdf_object_key:
+    if not inv.pdf_object_key and not inv.details:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_PDF_DETAIL)
     token = create_invoice_download_token(
         user_id=current_user.id,
@@ -298,14 +369,14 @@ async def download_invoice_pdf(
     # Permissions are re-checked on every download, so a link stops working if the user is
     # deactivated or loses access to the invoice.
     inv = await _get_visible_invoice(db, current_user, invoice_id)
-    if not inv.pdf_object_key:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_PDF_DETAIL)
     try:
-        pdf_bytes = await storage.get_bytes(inv.pdf_object_key)
+        pdf_bytes = await invoice_pdf_bytes(db, inv, storage)
     except FileNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Invoice PDF file not available"
         ) from exc
+    if pdf_bytes is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_PDF_DETAIL)
 
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", inv.tally_voucher_no) or "invoice"
     return Response(
