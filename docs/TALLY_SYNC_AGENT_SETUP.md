@@ -39,6 +39,18 @@ in the Gunina app.
 | NSSM | Download from nssm.cc and put `nssm.exe` in a folder on PATH, e.g. `C:\Windows`. |
 | Agent token | From the Gunina team (step 4). |
 
+### Tally in the cloud
+
+The agent has to run where it can reach TallyPrime's port 9000: on the Tally machine or on its
+network. It only makes outgoing HTTPS connections to Gunina, so nothing needs to reach in.
+Before onboarding a client who uses Tally in the cloud, find out which kind they have:
+
+| Tally setup | Supported? |
+|---|---|
+| Tally installed on a cloud Windows server or remote desktop from a hosting provider | **Yes**, if the agent can be installed on that server (or a machine on its network). Some providers lock servers down: ask them first. Then follow this guide as for an office PC. |
+| TallyPrime on AWS (Tally's own AWS hosting) | **Not verified yet.** Ask Tally or the client's Tally partner whether a customer's Windows service can run on the hosted machine and reach TallyPrime's HTTP port 9000. |
+| TallyPrime Cloud Access (Tally's managed service) | **Not supported today.** Tally states that syncing with local applications is not currently available on Cloud Access. Tell the Gunina team: this needs a different connection (see [Known limitations](#known-limitations)). |
+
 ## Step 1 – Turn on Tally's connectivity server
 
 1. In TallyPrime press **F1 (Help) → Settings → Connectivity**.
@@ -218,3 +230,8 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
   does not put the order back.
 - **Items or customers deleted in Tally** stay active (and orderable) in Gunina. Tell the Gunina
   team so they can remove them.
+- **TallyPrime Cloud Access** (and possibly TallyPrime on AWS) can't be connected yet, because
+  the agent can't be installed next to Tally there. A remote connection to Tally (a tunnel with
+  an authenticating gateway in front of it) is planned only if a client needs it. Tally on a
+  hosting provider's Windows server works if the agent can be installed on it (see
+  [Tally in the cloud](#tally-in-the-cloud)).

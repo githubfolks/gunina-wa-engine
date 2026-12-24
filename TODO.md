@@ -44,6 +44,13 @@ work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
 - [x] **Surface template failures.** Health summary and the console overview show failed and
       skipped customer updates in the last 24h with the latest reason.
 
+- [ ] **Confirm TallyPrime cloud support** before onboarding a client on Tally's cloud
+      products. Ask Tally or a Tally partner: on TallyPrime on AWS and on TallyPrime Cloud
+      Access, can a customer's Windows service on the hosted machine reach TallyPrime's HTTP
+      port 9000? If yes, the agent works unchanged. Tally on a hosting provider's Windows
+      server already works if the agent can be installed there (see the setup guide's
+      "Tally in the cloud" section).
+
 ## P2: after the MVP
 
 - [ ] **Cloud media storage** (S3 / GCS) behind `MediaStorage`, needed for more than one API or
@@ -57,3 +64,9 @@ work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
 - [ ] **Customer self-registration** for WhatsApp numbers not yet in Tally (today they are
       turned away).
 - [ ] **Push receipts:** remove dead Expo device tokens.
+- [ ] **Remote connection for TallyPrime Cloud Access** (only if a client needs it and Tally
+      confirms the agent can't run there): point the agent at a tunnel to TallyPrime's port 9000
+      (`TALLY_XML_URL` already accepts any URL; the agent would also need to send a credential),
+      with a gateway in front that authenticates the agent, allows only the requests it sends (exports, Sales Order import) and blocks other
+      writes and embedded TDL, following Tally's tunnel and WebSocket integration guidance.
+      Several days of work plus a security review.
