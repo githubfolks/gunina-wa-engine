@@ -46,6 +46,11 @@ work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
 - [x] **Edit a draft in place.** "Ghee 5 kar do", "oil hatao", "2 aur sugar" (typed or a
       voice note) change just those lines and re-price from Tally; a change that can't be
       applied leaves the draft as it was. A complete new list still replaces the draft.
+- [x] **Hinglish replies.** Every bot message is in English or Hinglish. The language is
+      detected from the customer's messages (Devanagari or Gemini's `language` field) and
+      remembered; the customer switches with "Hindi" / "English" or the menu's Language row,
+      and staff can fix it on the console's Customers page. A choice is never overridden by
+      detection.
 - [ ] **Check edits with real Gemini output** in the pilot: whether Hinglish edits come back
       as `modify_order` rather than a new list (the prompt asks for it; tests use a stub).
 - [x] **WhatsApp opt-out.** STOP / UNSUBSCRIBE opts out of order updates (START opts back in);
@@ -69,7 +74,11 @@ work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
 - [ ] **Deleted items and customers in Tally:** deactivate them in Gunina.
 - [ ] **Partial and cancelled invoices:** adjust credit exposure instead of treating one invoice
       as covering the whole order for good.
-- [ ] **Editable, multilingual bot replies** per tenant (today fixed English strings in code).
+- [ ] **Hinglish order-update template.** Updates sent after the 24h window use the tenant's
+      one approved template and its language. A Hinglish customer still gets the English
+      template; register a Hinglish template with Meta and pick it per customer.
+- [ ] **Editable bot replies per tenant.** All texts are in `backend/app/services/bot_text.py`
+      (English and Hinglish); a tenant can't change them yet.
 - [ ] **Customer self-registration** for WhatsApp numbers not yet in Tally (today they are
       turned away).
 - [ ] **Push receipts:** remove dead Expo device tokens.

@@ -3,6 +3,13 @@ import { api, type CustomerRead } from "../api.ts";
 import { Card, Empty, ErrorAlert, Loading, PageHead, useAction, useLoad } from "../components/ui.tsx";
 import { formatMoney, timeAgo } from "../lib.ts";
 
+const LANGUAGE_NAMES = { en: "English", hi: "Hinglish" } as const;
+
+/** The select shows a language only when someone chose it; otherwise "Automatic". */
+function languageChoice(c: CustomerRead): "" | "en" | "hi" {
+  return c.reply_language && c.reply_language_source !== "auto" ? c.reply_language : "";
+}
+
 export function CustomersPage() {
   const { data, error, loading, reload } = useLoad(() =>
     Promise.all([api.customers(), api.salesReps()]),
@@ -26,7 +33,7 @@ export function CustomersPage() {
     <>
       <PageHead
         title="Customers"
-        subtitle="Synced from Tally's Sundry Debtors. Assign each customer a sales rep for their tasks and escalations."
+        subtitle="Synced from Tally's Sundry Debtors. Assign each customer a sales rep for their tasks and escalations, and choose the language the WhatsApp bot replies in."
         actions={
           <input
             placeholder="Search name, ledger or phone"
@@ -54,6 +61,7 @@ export function CustomersPage() {
                   <th className="num">Outstanding</th>
                   <th className="num">Credit limit</th>
                   <th>Sales rep</th>
+                  <th>Bot language</th>
                 </tr>
               </thead>
               <tbody>
@@ -92,6 +100,32 @@ export function CustomersPage() {
                           </option>
                         ))}
                       </select>
+                    </td>
+                    <td>
+                      <select
+                        aria-label={`Bot language for ${c.name}`}
+                        value={languageChoice(c)}
+                        disabled={busy}
+                        onChange={(e) => {
+                          const value = e.target.value as "" | "en" | "hi";
+                          run(
+                            () => api.setReplyLanguage(c.id, value || null),
+                            value ? `Replies in ${LANGUAGE_NAMES[value]}` : "Language set to automatic",
+                          ).then((ok) => ok && reload());
+                        }}
+                      >
+                        <option value="">
+                          Automatic
+                          {c.reply_language_source === "auto" && c.reply_language
+                            ? ` (now ${LANGUAGE_NAMES[c.reply_language]})`
+                            : ""}
+                        </option>
+                        <option value="en">English</option>
+                        <option value="hi">Hinglish</option>
+                      </select>
+                      {c.reply_language_source === "customer" && (
+                        <div className="cell-sub">Chosen by customer</div>
+                      )}
                     </td>
                   </tr>
                 ))}

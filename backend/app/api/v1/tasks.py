@@ -102,10 +102,7 @@ async def approve_task(
         db,
         wa_client,
         order=order,
-        text=(
-            f"Good news: your order {order.order_reference} (Rs.{order.total_amount} "
-            "+ GST as applicable) has been approved and will be dispatched soon."
-        ),
+        text_key="update_approved",
         template_status="approved and will be dispatched soon",
     )
     return response
@@ -133,10 +130,7 @@ async def reject_task(
         db,
         wa_client,
         order=order,
-        text=(
-            f"Sorry, your order {order.order_reference} could not be approved on credit. "
-            "Our team will contact you to discuss it."
-        ),
+        text_key="update_rejected",
         template_status="could not be approved; our team will contact you",
     )
     return response
@@ -189,10 +183,7 @@ async def cancel_order_endpoint(
         db,
         wa_client,
         order=order,
-        text=(
-            f"Your order {order.order_reference} has been cancelled. "
-            "Please contact us if you have any questions."
-        ),
+        text_key="update_cancelled",
         template_status="cancelled",
     )
     return response

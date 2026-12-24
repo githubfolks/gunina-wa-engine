@@ -35,6 +35,7 @@ from app.schemas.ai import (
     DraftChangeAction,
     ExtractedLineItem,
 )
+from app.services.bot_text import customer_language, has_devanagari, localize, t
 from app.services.escalation_service import open_escalation_task
 from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.notification_service import (
@@ -56,10 +57,9 @@ from app.services.rag_service import (
 
 logger = logging.getLogger(__name__)
 
-AI_FAILURE_REPLY = (
-    "Sorry, we couldn't process your message just now. "
-    "Our team has been notified and will get back to you shortly."
-)
+# English texts, kept as names for callers and tests; replies go out in the customer's
+# language via bot_text.
+AI_FAILURE_REPLY = t("ai_failure", "en")
 
 
 @dataclass
@@ -82,99 +82,86 @@ class OrchestrationOutcome:
     show_menu: bool = False
 
 
-CONFIRM_PROMPT = "Please reply CONFIRM to place your order, or CANCEL to discard it."
-DRAFT_EXPIRED_REPLY = (
-    "Your earlier draft order has expired, so nothing was placed. "
-    "Please send your item list again."
-)
-PRICE_CHANGED_PREFIX = "Prices have changed since your last summary. Updated order:"
-DRAFT_CANCELLED_REPLY = "Your draft order has been cancelled. Send a new list anytime."
+CONFIRM_PROMPT = t("confirm_prompt", "en")
+DRAFT_EXPIRED_REPLY = t("draft_expired", "en")
+PRICE_CHANGED_PREFIX = t("price_changed_prefix", "en")
+DRAFT_CANCELLED_REPLY = t("draft_cancelled", "en")
 
 # ---- Main menu and buttons. Taps arrive as "interactive" events carrying these ids and are
 # handled without the AI. Meta limits: button title 20 chars, list row title 24, description
 # 72, button/list body 1024 (we keep list bodies to the same limit).
 INTERACTIVE_BODY_LIMIT = 1024
-MENU_BUTTON_LABEL = "Menu"
-MENU_ORDER, MENU_REORDER, MENU_STATUS, MENU_STAFF = (
-    "menu:order", "menu:reorder", "menu:status", "menu:staff",
+MENU_ORDER, MENU_REORDER, MENU_STATUS, MENU_STAFF, MENU_LANGUAGE = (
+    "menu:order", "menu:reorder", "menu:status", "menu:staff", "menu:language",
 )
-MENU_ROWS: list[tuple[str, str, str]] = [
-    (MENU_ORDER, "Place an order", "Type it, send a voice note or a photo of your list"),
-    (MENU_REORDER, "Repeat last order", "Same items as your last order, at today's rates"),
-    (MENU_STATUS, "My orders", "Status of your recent orders"),
-    (MENU_STAFF, "Talk to our team", "Someone from our team will reply here"),
+_MENU_KEYS = [
+    (MENU_ORDER, "menu_order"),
+    (MENU_REORDER, "menu_reorder"),
+    (MENU_STATUS, "menu_status"),
+    (MENU_STAFF, "menu_staff"),
+    (MENU_LANGUAGE, "menu_language"),
 ]
-WELCOME_REPLY = (
-    "Namaste! How can we help you today?\n"
-    "Tap Menu below, or just send your order as a message, voice note or photo."
-)
+
+
+def menu_rows(lang: str) -> list[tuple[str, str, str]]:
+    return [(rid, t(key, lang), t(f"{key}_desc", lang)) for rid, key in _MENU_KEYS]
+
+
+MENU_ROWS = menu_rows("en")
+LANGUAGE_BUTTONS = [("lang:en", "English"), ("lang:hi", "Hinglish")]
+WELCOME_REPLY = t("welcome", "en")
 # Whole-message greetings that open the menu without asking the AI.
 GREETING_KEYWORDS = frozenset({
     "hi", "hii", "hiii", "hello", "helo", "hey", "namaste", "namaskar", "menu", "help",
 })
-ORDER_HOW_TO_REPLY = (
-    "Send your item list with quantities, for example: Desi Ghee 1L 10 tin.\n"
-    "You can type it, send a voice note, or send a photo of a handwritten list."
-)
-STAFF_REPLY = "I've asked our team to get in touch. They will reply to you here shortly."
-NO_PREVIOUS_ORDER_REPLY = (
-    "I couldn't find an earlier order to repeat. Send your item list to place a new order."
-)
-EDIT_DRAFT_REPLY = (
-    "Tell me what to change, for example: \"ghee 5 kar do\", \"oil hatao\" or "
-    "\"add 2 sugar\". You can type it or send a voice note.\n"
-    "Or send a complete new list to replace this order."
-)
-NO_OPEN_DRAFT_REPLY = (
-    "You don't have an order waiting for confirmation. Send your item list to start one."
-)
-UNCLEAR_CHANGE_REPLY = (
-    "I'm not sure what to change. Tell me the item and the new quantity, for example: "
-    "\"ghee 5 kar do\" or \"oil hatao\". Your order is unchanged."
-)
-ALL_ITEMS_REMOVED_REPLY = "You removed every item, so this order has been cancelled."
-STALE_BUTTON_REPLY = (
-    "That order summary is no longer open (it was already placed, cancelled or has expired)."
-)
-OLD_SUMMARY_REPLY = (
-    "That button is from an earlier order summary. "
-    "Please use the buttons on your latest summary."
-)
-SHORT_BUTTON_PROMPT = "Place this order?"
-CONFIRM_TITLE, EDIT_TITLE, CANCEL_TITLE = "Confirm", "Edit", "Cancel"
+# Whole-message requests to switch the reply language.
+LANGUAGE_KEYWORDS = {
+    "english": "en", "angrezi": "en",
+    "hindi": "hi", "hinglish": "hi", "\u0939\u093f\u0902\u0926\u0940": "hi",
+    "\u0939\u093f\u0928\u094d\u0926\u0940": "hi",
+}
+ORDER_HOW_TO_REPLY = t("order_how_to", "en")
+STAFF_REPLY = t("staff", "en")
+NO_PREVIOUS_ORDER_REPLY = t("no_previous_order", "en")
+EDIT_DRAFT_REPLY = t("edit_draft", "en")
+NO_OPEN_DRAFT_REPLY = t("no_open_draft", "en")
+UNCLEAR_CHANGE_REPLY = t("unclear_change", "en")
+ALL_ITEMS_REMOVED_REPLY = t("all_items_removed", "en")
+STALE_BUTTON_REPLY = t("stale_button", "en")
+OLD_SUMMARY_REPLY = t("old_summary", "en")
+SHORT_BUTTON_PROMPT = t("short_button_prompt", "en")
 
 # WhatsApp opt-out keywords (exact message, case-insensitive). Opted-out customers still get
 # replies when they write to us, but no proactive order updates or templates.
 OPT_OUT_KEYWORDS = frozenset({"stop", "unsubscribe", "stop all", "opt out", "optout"})
 OPT_IN_KEYWORDS = frozenset({"start", "subscribe", "unstop", "opt in", "optin"})
-OPT_OUT_REPLY = (
-    "You will no longer receive order update messages from us. You can still message us to "
-    "order anytime. Reply START to turn updates back on."
-)
-OPT_IN_REPLY = "Order update messages are turned back on. Reply STOP to turn them off."
+OPT_OUT_REPLY = t("opt_out", "en")
+OPT_IN_REPLY = t("opt_in", "en")
 
-ORDER_STATUS_LABELS = {
-    OrderStatus.PENDING_APPROVAL.value: "awaiting credit approval",
-    OrderStatus.CONFIRMED.value: "confirmed, being prepared",
-    OrderStatus.SYNCED_TO_TALLY.value: "confirmed, being prepared",
-    OrderStatus.PACKED.value: "packed, ready to dispatch",
-    OrderStatus.DISPATCHED.value: "dispatched, on the way",
-    OrderStatus.DELIVERED.value: "delivered",
-    OrderStatus.REJECTED.value: "not approved",
-    OrderStatus.CANCELLED.value: "cancelled",
+ORDER_STATUS_KEYS = {
+    OrderStatus.PENDING_APPROVAL.value: "status_pending_approval",
+    OrderStatus.CONFIRMED.value: "status_confirmed",
+    OrderStatus.SYNCED_TO_TALLY.value: "status_confirmed",
+    OrderStatus.PACKED.value: "status_packed",
+    OrderStatus.DISPATCHED.value: "status_dispatched",
+    OrderStatus.DELIVERED.value: "status_delivered",
+    OrderStatus.REJECTED.value: "status_rejected",
+    OrderStatus.CANCELLED.value: "status_cancelled",
 }
 ORDER_STATUS_LOOKBACK = timedelta(days=30)
-NO_RECENT_ORDERS_REPLY = (
-    "I couldn't find any orders from your number in the last 30 days. "
-    "Send your item list anytime to place a new order."
-)
+NO_RECENT_ORDERS_REPLY = t("no_recent_orders", "en")
+
+
+def _whole_message(event: WebhookEvent) -> str | None:
+    """The text message, lower-cased with spacing and trailing ./! tidied; None otherwise."""
+    if event.message_type != "text" or not event.text_body:
+        return None
+    return " ".join(event.text_body.strip().lower().split()).strip(".!")
 
 
 def _opt_keyword(event: WebhookEvent) -> str | None:
     """Return "out" / "in" when the whole message is an opt-out / opt-in keyword."""
-    if event.message_type != "text" or not event.text_body:
-        return None
-    text = " ".join(event.text_body.strip().lower().split()).strip(".!")
+    text = _whole_message(event)
     if text in OPT_OUT_KEYWORDS:
         return "out"
     if text in OPT_IN_KEYWORDS:
@@ -196,11 +183,13 @@ async def _order_status_reply(db: AsyncSession, *, tenant_id: uuid.UUID, custome
             .limit(3)
         )
     ).scalars().all()
+    lang = customer_language(customer)
     if not orders:
-        return NO_RECENT_ORDERS_REPLY
-    lines = ["Your recent orders:"]
+        return t("no_recent_orders", lang)
+    lines = [t("recent_orders_header", lang)]
     for o in orders:
-        label = ORDER_STATUS_LABELS.get(o.status, o.status.replace("_", " "))
+        key = ORDER_STATUS_KEYS.get(o.status)
+        label = t(key, lang) if key else o.status.replace("_", " ")
         lines.append(
             f"- {o.order_reference} ({o.created_at:%d %b}, Rs.{o.total_amount}): {label}"
         )
@@ -227,18 +216,16 @@ def _draft_payload(priced: PricedDraftResult) -> dict[str, object]:
     }
 
 
-def _summary_buttons(draft_id: str) -> list[tuple[str, str]]:
+def _summary_buttons(draft_id: str, lang: str) -> list[tuple[str, str]]:
     return [
-        (f"order:confirm:{draft_id}", CONFIRM_TITLE),
-        (f"order:edit:{draft_id}", EDIT_TITLE),
-        (f"order:cancel:{draft_id}", CANCEL_TITLE),
+        (f"order:confirm:{draft_id}", t("btn_confirm", lang)),
+        (f"order:edit:{draft_id}", t("btn_edit", lang)),
+        (f"order:cancel:{draft_id}", t("btn_cancel", lang)),
     ]
 
 
 def _is_greeting(event: WebhookEvent) -> bool:
-    if event.message_type != "text" or not event.text_body:
-        return False
-    return " ".join(event.text_body.strip().lower().split()).strip(".!") in GREETING_KEYWORDS
+    return _whole_message(event) in GREETING_KEYWORDS
 
 
 def _draft_expired(draft: dict[str, object], now: datetime) -> bool:
@@ -259,41 +246,41 @@ def _prices_changed(draft: dict[str, object], priced: PricedDraftResult) -> bool
     return quoted != current or str(draft.get("subtotal")) != str(priced.subtotal)
 
 
-def _format_confirmation_summary(priced: PricedDraftResult) -> str:
-    lines = ["Order Summary (verified catalog rates):"]
+def _format_confirmation_summary(priced: PricedDraftResult, lang: str) -> str:
+    lines = [t("summary_header", lang)]
     for item in priced.priced_items:
         lines.append(
             f"- {item.item_name} ({item.sku}): {item.quantity} {item.unit} x "
             f"Rs.{item.unit_price} = Rs.{item.line_total}"
         )
-    lines.append(f"Subtotal: Rs.{priced.subtotal} (+ GST as applicable)")
+    lines.append(t("summary_subtotal", lang, subtotal=priced.subtotal))
 
     if priced.stock_warnings:
         lines.append("")
-        lines.append("Low stock notice:")
+        lines.append(t("low_stock_header", lang))
         for w in priced.stock_warnings:
             lines.append(
-                f"- {w.item_name}: requested {w.requested_qty} {w.unit}, "
-                f"currently synced stock {w.available_stock} {w.unit}."
+                t("low_stock_line", lang, name=w.item_name, requested=w.requested_qty,
+                  unit=w.unit, available=w.available_stock)
             )
-        lines.append("Tap Edit to change quantities, or Confirm to proceed.")
+        lines.append(t("summary_cta_low_stock", lang))
     else:
-        lines.append("Tap Confirm to place this order, Edit to change it, or Cancel.")
-    lines.append("(You can also reply CONFIRM or CANCEL.)")
+        lines.append(t("summary_cta", lang))
+    lines.append(t("summary_typed", lang))
     return "\n".join(lines)
 
 
 def _summary_outcome(
-    conv: Conversation, priced: PricedDraftResult, *, prefix: str = ""
+    conv: Conversation, priced: PricedDraftResult, lang: str, *, prefix: str = ""
 ) -> OrchestrationOutcome:
     """Open (or replace) the customer's draft and reply with its summary and buttons."""
     conv.draft_payload = _draft_payload(priced)
     conv.state = ConversationState.AWAITING_CONFIRMATION.value
-    summary = _format_confirmation_summary(priced)
+    summary = _format_confirmation_summary(priced, lang)
     return OrchestrationOutcome(
         reply_text=f"{prefix}\n{summary}" if prefix else summary,
         conversation_state=conv.state,
-        buttons=_summary_buttons(str(conv.draft_payload["draft_id"])),
+        buttons=_summary_buttons(str(conv.draft_payload["draft_id"]), lang),
     )
 
 
@@ -390,11 +377,9 @@ async def process_ready_webhook_event(
     ).scalar_one_or_none()
 
     if customer is None:
+        # Language unknown: say it in both.
         outcome = OrchestrationOutcome(
-            reply_text=(
-                "Your WhatsApp number is not yet linked to a registered account. "
-                "Please contact our sales desk for assistance."
-            ),
+            reply_text=f"{t('unregistered', 'en')}\n\n{t('unregistered', 'hi')}",
             conversation_state=ConversationState.ESCALATED.value,
             escalated=True,
         )
@@ -405,6 +390,8 @@ async def process_ready_webhook_event(
 
     conv = await _get_or_create_conversation(db, tenant_id=tenant.id, customer=customer)
     conv.last_customer_msg_at = datetime.now(UTC)
+    if has_devanagari(event.text_body):
+        _learn_language(customer, "hi", source="auto")
 
     opt = _opt_keyword(event)
     if opt is not None:
@@ -422,7 +409,7 @@ async def process_ready_webhook_event(
                 )
             )
         outcome = OrchestrationOutcome(
-            reply_text=OPT_OUT_REPLY if opt == "out" else OPT_IN_REPLY,
+            reply_text=t("opt_out" if opt == "out" else "opt_in", customer_language(customer)),
             conversation_state=conv.state,
         )
         event.processing_status = "processed"
@@ -443,9 +430,16 @@ async def process_ready_webhook_event(
                 event=event,
                 embedding_provider=embedding_provider,
             )
+        elif (choice := LANGUAGE_KEYWORDS.get(_whole_message(event) or "")) is not None:
+            _learn_language(customer, choice, source="customer")
+            outcome = OrchestrationOutcome(
+                reply_text=t("language_set", choice), conversation_state=conv.state
+            )
         elif _is_greeting(event):
             outcome = OrchestrationOutcome(
-                reply_text=WELCOME_REPLY, conversation_state=conv.state, show_menu=True
+                reply_text=t("welcome", customer_language(customer)),
+                conversation_state=conv.state,
+                show_menu=True,
             )
         else:
             catalog_preview = await search_catalog_items(db, tenant_id=tenant.id, limit=25)
@@ -461,6 +455,8 @@ async def process_ready_webhook_event(
                 extraction_provider=extraction_provider,
                 storage=storage or get_media_storage(),
             )
+            if extraction.language in ("en", "hi"):
+                _learn_language(customer, extraction.language, source="auto")
             outcome = await _apply_state_transition(
                 db=db,
                 tenant=tenant,
@@ -497,7 +493,9 @@ async def process_ready_webhook_event(
     event.error_message = None
     await db.commit()
 
-    await _send_outcome(tenant, customer.whatsapp_phone, outcome, wa_client)
+    await _send_outcome(
+        tenant, customer.whatsapp_phone, outcome, wa_client, customer_language(customer)
+    )
     await _notify_staff_of_new_order(db, push_provider, tenant_id=tenant.id, outcome=outcome)
     if outcome.escalation_task_id is not None:
         await notify_escalation(
@@ -509,6 +507,15 @@ async def process_ready_webhook_event(
             assigned_user_id=outcome.task_assigned_user_id,
         )
     return outcome
+
+
+def _learn_language(customer: Customer, lang: str, *, source: str) -> None:
+    """Remember the customer's reply language. Detection ("auto") never overrides a choice
+    made by the customer or staff; a choice always wins."""
+    if source == "auto" and customer.reply_language_source in ("customer", "staff"):
+        return
+    customer.reply_language = lang
+    customer.reply_language_source = source
 
 
 async def _notify_staff_of_new_order(
@@ -653,9 +660,10 @@ async def fail_event(
         )
     customer_name = customer.name if customer is not None else ""
     phone = event.sender_phone
+    lang = customer_language(customer)
     await db.commit()
 
-    await _send_reply_if_configured(tenant, phone, reply_text, wa_client)
+    await _send_reply_if_configured(tenant, phone, localize(reply_text, lang), wa_client)
     if escalation is not None and escalation.created:
         await notify_escalation(
             db,
@@ -724,11 +732,12 @@ async def _apply_state_transition(
     extraction: AIExtractionResult,
     embedding_provider: EmbeddingProvider | None,
 ) -> OrchestrationOutcome:
+    lang = customer_language(customer)
     if extraction.intent == CustomerIntent.CANCEL_ORDER:
         conv.state = ConversationState.IDLE.value
         conv.draft_payload = {}
         return OrchestrationOutcome(
-            reply_text=DRAFT_CANCELLED_REPLY, conversation_state=conv.state
+            reply_text=t("draft_cancelled", lang), conversation_state=conv.state
         )
 
     if extraction.intent == CustomerIntent.ORDER_STATUS:
@@ -748,7 +757,7 @@ async def _apply_state_transition(
         )
         if not policies:
             return OrchestrationOutcome(
-                reply_text="I don't have a verified policy on file for that. Escalating to staff.",
+                reply_text=t("no_policy", lang),
                 conversation_state=conv.state,
                 escalated=True,
             )
@@ -764,21 +773,16 @@ async def _apply_state_transition(
         )
         if not priced.priced_items:
             return OrchestrationOutcome(
-                reply_text=(
-                    "I could not find verified catalog pricing for the requested item(s). "
-                    "Our sales team will assist you shortly."
-                ),
+                reply_text=t("price_not_found", lang),
                 conversation_state=conv.state,
                 escalated=True,
             )
         lines = [
-            f"- {p.item_name} ({p.sku}): Rs.{p.unit_price} / {p.unit} (+ GST as applicable)"
+            t("price_line", lang, name=p.item_name, sku=p.sku, price=p.unit_price, unit=p.unit)
             for p in priced.priced_items
         ]
         if priced.unmapped_items:
-            lines.append(
-                f"Unverified items (staff will confirm): {', '.join(priced.unmapped_items)}"
-            )
+            lines.append(t("unverified_items", lang, items=", ".join(priced.unmapped_items)))
         return OrchestrationOutcome(reply_text="\n".join(lines), conversation_state=conv.state)
 
     if (
@@ -788,7 +792,9 @@ async def _apply_state_transition(
     ):
         if extraction.confidence < get_settings().ai_min_confidence:
             # Never place an order on a message we're unsure was a confirmation.
-            return OrchestrationOutcome(reply_text=CONFIRM_PROMPT, conversation_state=conv.state)
+            return OrchestrationOutcome(
+                reply_text=t("confirm_prompt", lang), conversation_state=conv.state
+            )
         return await _confirm_draft(
             db=db,
             tenant=tenant,
@@ -803,6 +809,7 @@ async def _apply_state_transition(
             db=db,
             tenant=tenant,
             conv=conv,
+            lang=lang,
             extraction=extraction,
             embedding_provider=embedding_provider,
         )
@@ -811,8 +818,7 @@ async def _apply_state_transition(
         if extraction.confidence < get_settings().ai_min_confidence:
             return OrchestrationOutcome(
                 reply_text=(
-                    extraction.clarification_needed
-                    or "Your message/image was slightly unclear. Please resend clearly."
+                    extraction.clarification_needed or t("unclear_input", lang)
                 ),
                 conversation_state=conv.state,
                 escalated=True,
@@ -826,23 +832,16 @@ async def _apply_state_transition(
         )
         if priced.unmapped_items:
             # BR-01: Never invent prices or drop unmapped items silently
-            missing_str = ", ".join(priced.unmapped_items)
             return OrchestrationOutcome(
-                reply_text=(
-                    f"I could not match these item(s) in our verified catalog: {missing_str}. "
-                    "Please clarify the exact product name(s), or our sales team will help."
-                ),
+                reply_text=t("unmatched_items", lang, items=", ".join(priced.unmapped_items)),
                 conversation_state=conv.state,
                 escalated=True,
             )
 
-        return _summary_outcome(conv, priced)
+        return _summary_outcome(conv, priced, lang)
 
     return OrchestrationOutcome(
-        reply_text=(
-            extraction.clarification_needed
-            or "Please send your item list (text, voice note, or photo) to place an order."
-        ),
+        reply_text=extraction.clarification_needed or t("send_list_prompt", lang),
         conversation_state=conv.state,
         show_menu=True,
     )
@@ -858,11 +857,12 @@ async def _confirm_draft(
     embedding_provider: EmbeddingProvider | None,
 ) -> OrchestrationOutcome:
     """Place the customer's open draft: re-price it live, then finalize (or re-ask on change)."""
+    lang = customer_language(customer)
     if _draft_expired(conv.draft_payload, datetime.now(UTC)):
         conv.state = ConversationState.IDLE.value
         conv.draft_payload = {}
         return OrchestrationOutcome(
-            reply_text=DRAFT_EXPIRED_REPLY, conversation_state=conv.state
+            reply_text=t("draft_expired", lang), conversation_state=conv.state
         )
     draft_items = [
         ExtractedLineItem(
@@ -882,16 +882,13 @@ async def _confirm_draft(
     if priced.unmapped_items or not priced.priced_items:
         conv.state = ConversationState.ESCALATED.value
         return OrchestrationOutcome(
-            reply_text=(
-                "One or more items in your draft are no longer active in our catalog. "
-                "Please re-submit your order or contact our team."
-            ),
+            reply_text=t("draft_items_inactive", lang),
             conversation_state=conv.state,
             escalated=True,
         )
     if _prices_changed(conv.draft_payload, priced):
         # The customer agreed to the old total; show the new one and ask again.
-        return _summary_outcome(conv, priced, prefix=PRICE_CHANGED_PREFIX)
+        return _summary_outcome(conv, priced, lang, prefix=t("price_changed_prefix", lang))
 
     media_urls = [event.media_object_key] if event.media_object_key else []
     finalized = await finalize_confirmed_order(
@@ -904,17 +901,12 @@ async def _confirm_draft(
     conv.state = ConversationState.IDLE.value
     conv.draft_payload = {}
 
-    if finalized.requires_credit_approval:
-        reply = (
-            f"Order {finalized.order.order_reference} (Rs.{finalized.order.total_amount} "
-            "+ GST as applicable) has been received and is awaiting credit approval. "
-            "We will notify you once approved."
-        )
-    else:
-        reply = (
-            f"Order {finalized.order.order_reference} (Rs.{finalized.order.total_amount} "
-            "+ GST as applicable) is confirmed and queued for dispatch."
-        )
+    reply = t(
+        "order_pending_approval" if finalized.requires_credit_approval else "order_confirmed",
+        lang,
+        ref=finalized.order.order_reference,
+        total=finalized.order.total_amount,
+    )
     return OrchestrationOutcome(
         reply_text=reply,
         conversation_state=conv.state,
@@ -962,6 +954,7 @@ async def _handle_reply_tap(
 ) -> OrchestrationOutcome:
     """Act on a tapped button or menu row. Deterministic: the AI is never asked."""
     reply_id = event.interactive_reply_id or ""
+    lang = customer_language(customer)
 
     if reply_id.startswith("order:"):
         _, action, draft_id = (reply_id.split(":", 2) + ["", ""])[:3]
@@ -974,11 +967,11 @@ async def _handle_reply_tap(
         if not open_draft_id:
             # Already placed, cancelled or expired: a second tap must never re-order.
             return OrchestrationOutcome(
-                reply_text=STALE_BUTTON_REPLY, conversation_state=conv.state, show_menu=True
+                reply_text=t("stale_button", lang), conversation_state=conv.state, show_menu=True
             )
         if draft_id != open_draft_id:
             return OrchestrationOutcome(
-                reply_text=OLD_SUMMARY_REPLY, conversation_state=conv.state
+                reply_text=t("old_summary", lang), conversation_state=conv.state
             )
         if action == "confirm":
             return await _confirm_draft(
@@ -990,16 +983,34 @@ async def _handle_reply_tap(
                 embedding_provider=embedding_provider,
             )
         if action == "edit":
-            return OrchestrationOutcome(reply_text=EDIT_DRAFT_REPLY, conversation_state=conv.state)
+            return OrchestrationOutcome(
+                reply_text=t("edit_draft", lang), conversation_state=conv.state
+            )
         if action == "cancel":
             conv.state = ConversationState.IDLE.value
             conv.draft_payload = {}
             return OrchestrationOutcome(
-                reply_text=DRAFT_CANCELLED_REPLY, conversation_state=conv.state, show_menu=True
+                reply_text=t("draft_cancelled", lang),
+                conversation_state=conv.state,
+                show_menu=True,
             )
 
+    if reply_id in ("lang:en", "lang:hi"):
+        choice = reply_id.removeprefix("lang:")
+        _learn_language(customer, choice, source="customer")
+        return OrchestrationOutcome(
+            reply_text=t("language_set", choice), conversation_state=conv.state
+        )
+    if reply_id == MENU_LANGUAGE:
+        return OrchestrationOutcome(
+            reply_text=t("language_prompt", lang),
+            conversation_state=conv.state,
+            buttons=LANGUAGE_BUTTONS,
+        )
     if reply_id == MENU_ORDER:
-        return OrchestrationOutcome(reply_text=ORDER_HOW_TO_REPLY, conversation_state=conv.state)
+        return OrchestrationOutcome(
+            reply_text=t("order_how_to", lang), conversation_state=conv.state
+        )
     if reply_id == MENU_REORDER:
         return await _repeat_last_order(db, tenant=tenant, customer=customer, conv=conv)
     if reply_id == MENU_STATUS:
@@ -1009,11 +1020,11 @@ async def _handle_reply_tap(
         )
     if reply_id == MENU_STAFF:
         return OrchestrationOutcome(
-            reply_text=STAFF_REPLY, conversation_state=conv.state, escalated=True
+            reply_text=t("staff", lang), conversation_state=conv.state, escalated=True
         )
     # Unknown id (e.g. a button from an older bot version): offer the menu.
     return OrchestrationOutcome(
-        reply_text=WELCOME_REPLY, conversation_state=conv.state, show_menu=True
+        reply_text=t("welcome", lang), conversation_state=conv.state, show_menu=True
     )
 
 
@@ -1031,6 +1042,7 @@ async def _repeat_last_order(
     Items are matched by exact SKU only (no semantic search), so an item that has since been
     deactivated is listed as left out rather than swapped for a look-alike.
     """
+    lang = customer_language(customer)
     last = (
         await db.execute(
             select(Order)
@@ -1063,7 +1075,7 @@ async def _repeat_last_order(
     )
     if last is None or not rows:
         return OrchestrationOutcome(
-            reply_text=NO_PREVIOUS_ORDER_REPLY, conversation_state=conv.state
+            reply_text=t("no_previous_order", lang), conversation_state=conv.state
         )
 
     names = {sku: item.item_name_snapshot for item, sku in rows}
@@ -1080,16 +1092,13 @@ async def _repeat_last_order(
                 for raw in priced.unmapped_items]
     if not priced.priced_items:
         return OrchestrationOutcome(
-            reply_text=(
-                f"None of the items from order {last.order_reference} are available now. "
-                "Please send a new item list."
-            ),
+            reply_text=t("reorder_none_available", lang, ref=last.order_reference),
             conversation_state=conv.state,
         )
-    prefix = f"Repeat of order {last.order_reference} at today's rates."
+    prefix = t("reorder_prefix", lang, ref=last.order_reference)
     if left_out:
-        prefix += f"\nLeft out (no longer available): {', '.join(left_out)}"
-    return _summary_outcome(conv, priced, prefix=prefix)
+        prefix += "\n" + t("left_out", lang, items=", ".join(left_out))
+    return _summary_outcome(conv, priced, lang, prefix=prefix)
 
 
 async def _send_outcome(
@@ -1097,6 +1106,7 @@ async def _send_outcome(
     to_phone: str | None,
     outcome: OrchestrationOutcome,
     wa_client: MetaWhatsAppClient | None,
+    lang: str = "en",
 ) -> None:
     """Send the reply, with its buttons or the menu when it has them.
 
@@ -1124,7 +1134,7 @@ async def _send_outcome(
                 body=body,
             )
             text_sent = True
-            body = SHORT_BUTTON_PROMPT if outcome.buttons else WELCOME_REPLY
+            body = t("short_button_prompt" if outcome.buttons else "welcome", lang)
         if outcome.buttons:
             await wa_client.send_reply_buttons(
                 phone_number_id=tenant.wa_phone_number_id,
@@ -1139,8 +1149,8 @@ async def _send_outcome(
                 access_token=token,
                 to_phone=to_phone,
                 body=body,
-                button_label=MENU_BUTTON_LABEL,
-                rows=MENU_ROWS,
+                button_label=t("menu_button", lang),
+                rows=menu_rows(lang),
             )
     except (WhatsAppAPIError, ValueError) as exc:
         logger.warning(
@@ -1177,6 +1187,7 @@ async def _modify_draft(
     db: AsyncSession,
     tenant: Tenant,
     conv: Conversation,
+    lang: str,
     extraction: AIExtractionResult,
     embedding_provider: EmbeddingProvider | None,
 ) -> OrchestrationOutcome:
@@ -1189,16 +1200,20 @@ async def _modify_draft(
     """
     draft = _open_draft_items(conv)
     if not draft:
-        return OrchestrationOutcome(reply_text=NO_OPEN_DRAFT_REPLY, conversation_state=conv.state)
+        return OrchestrationOutcome(
+            reply_text=t("no_open_draft", lang), conversation_state=conv.state
+        )
     if not extraction.changes or extraction.confidence < get_settings().ai_min_confidence:
         return OrchestrationOutcome(
-            reply_text=extraction.clarification_needed or UNCLEAR_CHANGE_REPLY,
+            reply_text=extraction.clarification_needed or t("unclear_change", lang),
             conversation_state=conv.state,
         )
     if _draft_expired(conv.draft_payload, datetime.now(UTC)):
         conv.state = ConversationState.IDLE.value
         conv.draft_payload = {}
-        return OrchestrationOutcome(reply_text=DRAFT_EXPIRED_REPLY, conversation_state=conv.state)
+        return OrchestrationOutcome(
+            reply_text=t("draft_expired", lang), conversation_state=conv.state
+        )
 
     quantities: dict[str, Decimal] = {i["sku"]: Decimal(str(i["quantity"])) for i in draft}
     # Drafts saved before names were stored have SKUs only.
@@ -1239,19 +1254,21 @@ async def _modify_draft(
     if unknown or needs_qty:
         problems = []
         if unknown:
-            problems.append(f"I couldn't find {', '.join(unknown)} in our catalog.")
+            problems.append(t("edit_unknown", lang, items=", ".join(unknown)))
         if needs_qty:
-            problems.append(f"How many {', '.join(needs_qty)} do you want?")
+            problems.append(t("edit_needs_qty", lang, items=", ".join(needs_qty)))
         # Nothing applied: the draft and its buttons stay as they were.
         return OrchestrationOutcome(
-            reply_text=" ".join(problems) + " Your order is unchanged.",
+            reply_text=" ".join([*problems, t("edit_unchanged", lang)]),
             conversation_state=conv.state,
         )
     if not quantities:
         conv.state = ConversationState.IDLE.value
         conv.draft_payload = {}
         return OrchestrationOutcome(
-            reply_text=ALL_ITEMS_REMOVED_REPLY, conversation_state=conv.state, show_menu=True
+            reply_text=t("all_items_removed", lang),
+            conversation_state=conv.state,
+            show_menu=True,
         )
 
     units = {i["sku"]: i.get("unit") for i in draft}
@@ -1268,19 +1285,16 @@ async def _modify_draft(
         conv.state = ConversationState.IDLE.value
         conv.draft_payload = {}
         return OrchestrationOutcome(
-            reply_text=(
-                "None of the items in your order are available now. "
-                "Please send a new item list."
-            ),
+            reply_text=t("edit_none_available", lang),
             conversation_state=conv.state,
         )
-    prefix = "Updated order."
+    prefix = t("updated_order", lang)
     left_out = [
         names.get(raw.removesuffix(" (price not available)"), raw)
         for raw in priced.unmapped_items
     ]
     if left_out:
-        prefix += f"\nLeft out (no longer available): {', '.join(left_out)}"
+        prefix += "\n" + t("left_out", lang, items=", ".join(left_out))
     if not_in_order:
-        prefix += f"\nNot in your order, so nothing removed: {', '.join(not_in_order)}"
-    return _summary_outcome(conv, priced, prefix=prefix)
+        prefix += "\n" + t("not_in_order", lang, items=", ".join(not_in_order))
+    return _summary_outcome(conv, priced, lang, prefix=prefix)

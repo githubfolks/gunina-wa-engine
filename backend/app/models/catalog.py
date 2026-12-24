@@ -38,6 +38,11 @@ class Customer(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     wa_opted_out_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Bot reply language: "en" or "hi" (Hinglish); null until detected (English meanwhile).
+    reply_language: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    # Who set it: "auto" (detected; may change with later messages), "customer" or "staff"
+    # (a choice; detection never overrides it).
+    reply_language_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 
 class CatalogItem(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):

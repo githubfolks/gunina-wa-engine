@@ -127,6 +127,7 @@ EXTRACTION_RESPONSE_SCHEMA: dict[str, Any] = {
         "query_text": {"type": "STRING"},
         "confidence": {"type": "NUMBER"},
         "clarification_needed": {"type": "STRING"},
+        "language": {"type": "STRING", "enum": ["en", "hi", "unknown"]},
     },
     "required": ["intent", "items", "confidence"],
 }
@@ -284,6 +285,11 @@ class GeminiExtractionAdapter:
             "is awaiting_confirmation, return intent='confirm_order'. "
             "If the customer asks where their order is, when it will arrive, or about the "
             "status of an order they already placed, return intent='order_status'. "
+            "Set language to 'hi' if the customer writes or speaks Hindi or Hinglish (Hindi in "
+            "Devanagari or in English letters), 'en' for English, or 'unknown' if the message "
+            "is only item names and numbers or a short word like ok, yes or confirm. "
+            "Write clarification_needed in Hinglish (Hindi in "
+            "English letters) when language is 'hi', otherwise in English. "
             "If conversation_state is awaiting_confirmation and the customer changes the "
             "current draft (changes a quantity, removes an item or adds items, e.g. 'ghee 5 "
             "kar do', 'oil hatao', '2 aur sugar', 'add 3 rice'), return intent='modify_order' "
@@ -312,7 +318,11 @@ class GeminiExtractionAdapter:
             "You are a B2B Indian wholesale order slip OCR & extraction assistant. "
             "Read the handwritten or printed order list image and extract item names, "
             "quantities, and units. Never invent prices or unreadable items; if illegible, "
-            "set intent='unclear' and explain in clarification_needed.\n"
+            "set intent='unclear' and explain in clarification_needed. "
+            "Set language to 'hi' if the caption or list is in Hindi or Hinglish (Hindi in "
+            "Devanagari or in English letters), 'en' for English, or 'unknown' if it is only "
+            "item names and numbers. Write clarification_needed in Hinglish (Hindi in "
+            "English letters) when language is 'hi', otherwise in English.\n"
             f"caption: {caption or '(none)'}\n"
             f"catalog_context:\n{catalog_block}"
         )

@@ -46,3 +46,5 @@ class AIExtractionResult(BaseModel):
     query_text: str | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     clarification_needed: str | None = None
+    # "en", "hi" (Hindi or Hinglish) or "unknown" (e.g. only item names and numbers).
+    language: str | None = None

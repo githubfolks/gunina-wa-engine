@@ -168,6 +168,10 @@ export interface CustomerRead {
   ledger_balance: string;
   last_synced_at: string | null;
   assigned_sales_rep_id: string | null;
+  /** Bot reply language: "en" or "hi" (Hinglish); null until detected. */
+  reply_language: "en" | "hi" | null;
+  /** "auto" (detected), "customer" or "staff" (a choice detection won't override). */
+  reply_language_source: "auto" | "customer" | "staff" | null;
 }
 export interface WhatsAppConfig {
   tenant_slug: string;
@@ -224,6 +228,11 @@ export const api = {
   assignRep: (customerId: string, salesRepId: string | null) =>
     request<CustomerRead>("PUT", `/customers/${customerId}/sales-rep`, {
       body: { sales_rep_id: salesRepId },
+    }),
+  /** null hands the language back to automatic detection. */
+  setReplyLanguage: (customerId: string, language: "en" | "hi" | null) =>
+    request<CustomerRead>("PUT", `/customers/${customerId}/reply-language`, {
+      body: { reply_language: language },
     }),
 
   users: () => request<UserRead[]>("GET", "/admin/users", { query: { limit: 500 } }),

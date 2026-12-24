@@ -12,6 +12,7 @@ from app.models.audit import AuditLog
 from app.models.catalog import Customer
 from app.models.order import Conversation, Order
 from app.models.tenant import Tenant
+from app.services.bot_text import customer_language, t
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +25,13 @@ async def send_order_update(
     wa_client: MetaWhatsAppClient | None,
     *,
     order: Order,
-    text: str,
+    text_key: str,
     template_status: str,
 ) -> str:
     """Tell the customer about their order. Never raises.
 
-    Within the 24h window a free-text message is sent; outside it, the tenant's approved
+    Within the 24h window the ``bot_text`` message ``text_key`` (placeholders ``{ref}`` and
+    ``{total}``) is sent in the customer's language; outside it, the tenant's approved
     order-update template (params: order reference, ``template_status``). If neither is
     possible, or sending fails, an audit entry records it so staff can phone the customer.
     Returns "text", "template", "skipped" or "failed".
@@ -52,6 +54,10 @@ async def send_order_update(
     except Exception as exc:  # pragma: no cover - defensive: never break the staff action
         logger.warning("Order update lookup failed: %s", exc)
         return "failed"
+
+    text = t(
+        text_key, customer_language(customer), ref=order.order_reference, total=order.total_amount
+    )
 
     result, reason = "skipped", ""
     if customer.wa_opted_out_at is not None:

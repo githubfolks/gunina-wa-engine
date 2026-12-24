@@ -36,6 +36,7 @@ from app.schemas.mobile import (
     InvoiceDownloadLink,
     InvoiceRead,
     RegisterDeviceTokenRequest,
+    SetReplyLanguageRequest,
     TaskStatusUpdateRequest,
     TenantBrandingResponse,
 )
@@ -217,6 +218,49 @@ async def assign_sales_rep(
             after_state={
                 "assigned_sales_rep_id": str(payload.sales_rep_id) if payload.sales_rep_id else None
             },
+        )
+    )
+    await db.commit()
+    await db.refresh(customer)
+    return CustomerLedgerRead.model_validate(customer)
+
+
+@router.put("/customers/{customer_id}/reply-language", response_model=CustomerLedgerRead)
+async def set_reply_language(
+    customer_id: uuid.UUID,
+    payload: SetReplyLanguageRequest,
+    current_user: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+) -> CustomerLedgerRead:
+    """Set the language the WhatsApp bot replies in ("en", or "hi" for Hinglish). Null hands
+    it back to automatic detection from the customer's messages."""
+    customer = (
+        await db.execute(
+            select(Customer)
+            .where(Customer.id == customer_id, Customer.tenant_id == current_user.tenant_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if customer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    before = {"reply_language": customer.reply_language,
+              "reply_language_source": customer.reply_language_source}
+    if payload.reply_language is None:
+        customer.reply_language_source = "auto" if customer.reply_language else None
+    else:
+        customer.reply_language = payload.reply_language
+        customer.reply_language_source = "staff"
+    db.add(
+        AuditLog(
+            tenant_id=current_user.tenant_id,
+            actor_type="user",
+            actor_id=str(current_user.id),
+            action="customer.reply_language_set",
+            entity_type="customer",
+            entity_id=str(customer.id),
+            before_state=before,
+            after_state={"reply_language": customer.reply_language,
+                         "reply_language_source": customer.reply_language_source},
         )
     )
     await db.commit()

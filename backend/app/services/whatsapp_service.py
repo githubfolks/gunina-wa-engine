@@ -14,6 +14,7 @@ from app.integrations.whatsapp_client import MetaWhatsAppClient, WhatsAppAPIErro
 from app.models.order import WebhookEvent
 from app.models.tenant import Tenant
 from app.schemas.whatsapp import NormalizedInboundMessage, WebhookAckResponse
+from app.services.bot_text import t
 from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.queue import JobEnqueuer
 
@@ -225,10 +226,7 @@ class MediaDownloadRetry(Exception):
     """A media download failed for a reason worth retrying (network, 429, Meta 5xx)."""
 
 
-MEDIA_FAILURE_REPLY = (
-    "Sorry, we couldn't open the photo or voice note you sent (files must be under 25 MB). "
-    "Please send it again, or type your order as a message. Our team has also been notified."
-)
+MEDIA_FAILURE_REPLY = t("media_failure", "en")  # sent in the customer's language
 
 
 async def fetch_and_store_event_media(

@@ -27,10 +27,17 @@ class CustomerLedgerRead(BaseModel):
     ledger_balance: Decimal
     last_synced_at: datetime | None
     assigned_sales_rep_id: uuid.UUID | None = None
+    reply_language: str | None = None
+    reply_language_source: str | None = None
 
 
 class AssignSalesRepRequest(BaseModel):
     sales_rep_id: uuid.UUID | None  # None unassigns
+
+
+class SetReplyLanguageRequest(BaseModel):
+    # None goes back to automatic detection.
+    reply_language: Literal["en", "hi"] | None
 
 
 class InvoiceRead(BaseModel):
