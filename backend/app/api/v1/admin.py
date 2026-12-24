@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_admin, get_current_approver
+from app.api.deps import Page, get_current_admin, get_current_approver, get_page
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import encrypt_secret
@@ -33,11 +33,13 @@ router = APIRouter(tags=["admin"])
 async def list_tenant_users(
     current_admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
+    page: Page = Depends(get_page),
 ) -> list[UserRead]:
-    stmt = (
+    stmt = page.apply(
         select(User)
         .where(User.tenant_id == current_admin.tenant_id)
-        .order_by(User.created_at.desc())
+        .order_by(User.created_at.desc()),
+        User.id,
     )
     users = (await db.execute(stmt)).scalars().all()
     return [UserRead.model_validate(u) for u in users]

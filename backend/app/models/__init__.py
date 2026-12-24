@@ -14,7 +14,7 @@ from app.models.order import (
     TaskType,
     WebhookEvent,
 )
-from app.models.tenant import ErpType, SyncAgent, Tenant, User, UserRole
+from app.models.tenant import ErpType, RefreshToken, SyncAgent, Tenant, User, UserRole
 
 __all__ = [
     "AuditLog",
@@ -29,6 +29,7 @@ __all__ = [
     "Order",
     "OrderItem",
     "OrderStatus",
+    "RefreshToken",
     "StorePolicy",
     "SyncAgent",
     "SyncDirection",

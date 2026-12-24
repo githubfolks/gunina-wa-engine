@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_admin
+from app.api.deps import Page, get_current_admin, get_page
 from app.core.database import get_db
 from app.models.audit import AuditLog
 from app.models.catalog import StorePolicy
@@ -56,12 +56,16 @@ def _audit(admin: User, action: str, policy: StorePolicy) -> AuditLog:
 async def list_policies(
     current_admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
+    page: Page = Depends(get_page),
 ) -> list[StorePolicyRead]:
     policies = (
         await db.execute(
-            select(StorePolicy)
-            .where(StorePolicy.tenant_id == current_admin.tenant_id)
-            .order_by(StorePolicy.title)
+            page.apply(
+                select(StorePolicy)
+                .where(StorePolicy.tenant_id == current_admin.tenant_id)
+                .order_by(StorePolicy.title),
+                StorePolicy.id,
+            )
         )
     ).scalars().all()
     return [_read(p) for p in policies]

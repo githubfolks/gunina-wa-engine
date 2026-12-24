@@ -74,10 +74,23 @@ export const apiClient = {
       body: { refresh_token: refreshToken },
     }),
 
+  logout: (refreshToken: string) =>
+    request<void>("/auth/logout", {
+      method: "POST",
+      body: { refresh_token: refreshToken },
+    }),
+
   me: (token: string) => request<UserProfile>("/auth/me", { token }),
 
   registerDeviceToken: (token: string, fcmToken: string) =>
     request<void>("/mobile/device-tokens", {
+      method: "POST",
+      token,
+      body: { fcm_token: fcmToken },
+    }),
+
+  unregisterDeviceToken: (token: string, fcmToken: string) =>
+    request<void>("/mobile/device-tokens/unregister", {
       method: "POST",
       token,
       body: { fcm_token: fcmToken },

@@ -78,6 +78,7 @@ class FakeCloud:
         self.outbound: list[dict[str, Any]] = []
         self.catalog_batch_sizes: list[int] = []
         self.acks: list[dict[str, Any]] = []
+        self.ack_status = 200
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         if not self.up:
@@ -98,6 +99,8 @@ class FakeCloud:
         if path.endswith("/ack"):
             payload = json.loads(req.content)
             self.acks.append(payload)
+            if self.ack_status != 200:
+                return httpx.Response(self.ack_status, json={"detail": "rejected"})
             # Like the real API: an acked order leaves the outbound queue.
             self.outbound = []
             return httpx.Response(200, json={})
@@ -199,3 +202,35 @@ async def test_failed_order_is_rewritten_after_cloud_requeue_but_synced_order_ne
     cloud.outbound = [ORDER]
     await _cycle(tally, cloud, queue)
     assert tally.sales_order_writes == 2
+
+
+async def test_permanently_rejected_ack_is_parked_not_retried_forever(tmp_path: Path) -> None:
+    tally, cloud = FakeTally(), FakeCloud()
+    queue = OfflineQueueStore(tmp_path / "q.sqlite3")
+    cloud.outbound = [ORDER]
+    cloud.ack_status = 409  # e.g. the order was cancelled in the cloud meanwhile
+
+    report = await _cycle(tally, cloud, queue)
+    assert report.outbound_written == 1
+    assert report.outbound_ack_rejected == 1
+    assert queue.list_pending_outbound() == []
+
+    # Next cycle: no further ACK attempts and, crucially, no second Tally write.
+    cloud.outbound = [ORDER]
+    await _cycle(tally, cloud, queue)
+    assert len(cloud.acks) == 1
+    assert tally.sales_order_writes == 1
+
+
+async def test_transient_ack_failure_is_retried(tmp_path: Path) -> None:
+    tally, cloud = FakeTally(), FakeCloud()
+    queue = OfflineQueueStore(tmp_path / "q.sqlite3")
+    cloud.outbound = [ORDER]
+    cloud.ack_status = 429
+
+    report = await _cycle(tally, cloud, queue)
+    assert report.outbound_ack_rejected == 0
+    cloud.ack_status = 200
+    report = await _cycle(tally, cloud, queue)
+    assert report.outbound_acked == 1
+    assert tally.sales_order_writes == 1

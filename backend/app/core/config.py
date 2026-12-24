@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -74,6 +75,16 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_auth_per_minute: int = 30
     rate_limit_webhook_per_minute: int = 120
+    # "redis" shares limits across API processes (use in production); "memory" is per process.
+    rate_limit_backend: Literal["memory", "redis"] = "memory"
+    # Reverse proxies / load balancers allowed to set X-Forwarded-For (IPs or CIDRs).
+    trusted_proxies: list[str] = Field(default_factory=list)
+
+    # Media / push / list limits
+    media_max_download_bytes: int = 25 * 1024 * 1024
+    expo_push_url: str = "https://exp.host/--/api/v2/push/send"
+    push_enabled: bool = True
+    max_device_tokens_per_user: int = 10
 
 
 @lru_cache

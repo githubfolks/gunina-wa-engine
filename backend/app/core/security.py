@@ -22,6 +22,18 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
     return password_hasher.verify(plain_password, password_hash)
 
 
+_dummy_password_hash: str | None = None
+
+
+def burn_password_check(plain_password: str) -> None:
+    """Spend the same time as a real check when the user doesn't exist, so login latency
+    doesn't reveal which emails are registered."""
+    global _dummy_password_hash
+    if _dummy_password_hash is None:
+        _dummy_password_hash = hash_password(secrets.token_urlsafe(16))
+    password_hasher.verify(plain_password, _dummy_password_hash)
+
+
 def create_token(
     *,
     subject: str,
@@ -29,6 +41,7 @@ def create_token(
     role: str,
     token_type: str,
     expires_delta: timedelta,
+    jti: uuid.UUID | None = None,
 ) -> str:
     settings = get_settings()
     now = datetime.now(UTC)
@@ -37,7 +50,7 @@ def create_token(
         "tenant_id": tenant_id,
         "role": role,
         "type": token_type,
-        "jti": str(uuid.uuid4()),
+        "jti": str(jti or uuid.uuid4()),
         "iat": int(now.timestamp()),
         "exp": int((now + expires_delta).timestamp()),
     }
@@ -55,14 +68,21 @@ def create_access_token(*, user_id: uuid.UUID, tenant_id: uuid.UUID, role: str) 
     )
 
 
-def create_refresh_token(*, user_id: uuid.UUID, tenant_id: uuid.UUID, role: str) -> str:
-    settings = get_settings()
+def refresh_token_lifetime() -> timedelta:
+    return timedelta(days=get_settings().jwt_refresh_token_expire_days)
+
+
+def create_refresh_token(
+    *, user_id: uuid.UUID, tenant_id: uuid.UUID, role: str, jti: uuid.UUID
+) -> str:
+    """Encode a refresh token. ``jti`` must be the id of its RefreshToken row."""
     return create_token(
         subject=str(user_id),
         tenant_id=str(tenant_id),
         role=role,
         token_type="refresh",
-        expires_delta=timedelta(days=settings.jwt_refresh_token_expire_days),
+        expires_delta=refresh_token_lifetime(),
+        jti=jti,
     )
 
 

@@ -1,23 +1,52 @@
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import jwt
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import (
+    burn_password_check,
     create_access_token,
     create_refresh_token,
     decode_token,
     generate_device_token,
     hash_password,
+    refresh_token_lifetime,
     verify_password,
 )
 from app.models.audit import AuditLog
-from app.models.tenant import SyncAgent, Tenant, User
+from app.models.tenant import RefreshToken, SyncAgent, Tenant, User
 from app.schemas.auth import LoginRequest, TokenResponse, UserCreateRequest
 from app.schemas.tenant import SyncAgentCreateRequest
+
+REFRESH_REUSE_GRACE = timedelta(seconds=30)
+
+
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+
+async def _issue_token_pair(db: AsyncSession, user: User) -> TokenResponse:
+    """Create a refresh-token record and return a new access/refresh pair (caller commits)."""
+    record = RefreshToken(
+        id=uuid.uuid4(),
+        tenant_id=user.tenant_id,
+        user_id=user.id,
+        expires_at=datetime.now(UTC) + refresh_token_lifetime(),
+    )
+    db.add(record)
+    await db.flush()
+    return TokenResponse(
+        access_token=create_access_token(
+            user_id=user.id, tenant_id=user.tenant_id, role=user.role
+        ),
+        refresh_token=create_refresh_token(
+            user_id=user.id, tenant_id=user.tenant_id, role=user.role, jti=record.id
+        ),
+    )
 
 
 async def authenticate_user(db: AsyncSession, payload: LoginRequest) -> TokenResponse:
@@ -32,71 +61,129 @@ async def authenticate_user(db: AsyncSession, payload: LoginRequest) -> TokenRes
         )
     )
     user = (await db.execute(stmt)).scalar_one_or_none()
-    if user is None or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid credentials",
-        )
+    if user is None:
+        burn_password_check(payload.password)
+        raise _unauthorized("Invalid credentials")
+    if not verify_password(payload.password, user.password_hash):
+        raise _unauthorized("Invalid credentials")
 
-    return TokenResponse(
-        access_token=create_access_token(
-            user_id=user.id, tenant_id=user.tenant_id, role=user.role
-        ),
-        refresh_token=create_refresh_token(
-            user_id=user.id, tenant_id=user.tenant_id, role=user.role
-        ),
+    tokens = await _issue_token_pair(db, user)
+    await db.commit()
+    return tokens
+
+
+def _refresh_token_id(refresh_token: str) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    """Validate a refresh JWT and return (jti, user_id, tenant_id)."""
+    try:
+        payload = decode_token(refresh_token)
+    except jwt.PyJWTError as exc:
+        raise _unauthorized("Invalid or expired refresh token") from exc
+    if payload.get("type") != "refresh":
+        raise _unauthorized("Invalid token type")
+    try:
+        return (
+            uuid.UUID(str(payload["jti"])),
+            uuid.UUID(str(payload["sub"])),
+            uuid.UUID(str(payload["tenant_id"])),
+        )
+    except (KeyError, ValueError) as exc:
+        raise _unauthorized("Malformed token claims") from exc
+
+
+async def _revoke_all_user_tokens(db: AsyncSession, user_id: uuid.UUID, now: datetime) -> None:
+    await db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
     )
 
 
 async def refresh_tokens(db: AsyncSession, refresh_token: str) -> TokenResponse:
-    try:
-        payload = decode_token(refresh_token)
-    except jwt.PyJWTError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired refresh token",
-        ) from exc
+    """Rotate a refresh token: the presented token is revoked and a new pair issued."""
+    jti, user_id, tenant_id = _refresh_token_id(refresh_token)
+    now = datetime.now(UTC)
 
-    if payload.get("type") != "refresh":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token type",
+    record = (
+        await db.execute(
+            select(RefreshToken)
+            .where(
+                RefreshToken.id == jti,
+                RefreshToken.user_id == user_id,
+                RefreshToken.tenant_id == tenant_id,
+            )
+            .with_for_update()
         )
+    ).scalar_one_or_none()
+    if record is None or record.expires_at <= now:
+        raise _unauthorized("Invalid or expired refresh token")
 
-    try:
-        user_id = uuid.UUID(str(payload["sub"]))
-        tenant_id = uuid.UUID(str(payload["tenant_id"]))
-    except (KeyError, ValueError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Malformed token claims",
-        ) from exc
+    if record.revoked_at is not None:
+        if now - record.revoked_at > REFRESH_REUSE_GRACE:
+            # A token that was already rotated away is being replayed: assume it leaked and
+            # end every session of this user.
+            await _revoke_all_user_tokens(db, user_id, now)
+            db.add(
+                AuditLog(
+                    tenant_id=tenant_id,
+                    actor_type="system",
+                    actor_id="auth",
+                    action="auth.refresh_token_reuse_detected",
+                    entity_type="user",
+                    entity_id=str(user_id),
+                    after_state={"refresh_token_id": str(jti)},
+                )
+            )
+            await db.commit()
+        # Within the grace window (e.g. the client lost the rotation response) just refuse.
+        raise _unauthorized("Refresh token has been revoked")
 
-    stmt = (
-        select(User)
-        .join(Tenant, Tenant.id == User.tenant_id)
-        .where(
-            User.id == user_id,
-            User.tenant_id == tenant_id,
-            User.is_active.is_(True),
-            Tenant.is_active.is_(True),
+    user = (
+        await db.execute(
+            select(User)
+            .join(Tenant, Tenant.id == User.tenant_id)
+            .where(
+                User.id == user_id,
+                User.tenant_id == tenant_id,
+                User.is_active.is_(True),
+                Tenant.is_active.is_(True),
+            )
         )
-    )
-    user = (await db.execute(stmt)).scalar_one_or_none()
+    ).scalar_one_or_none()
     if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User or tenant is inactive or not found",
-        )
+        raise _unauthorized("User or tenant is inactive or not found")
 
-    return TokenResponse(
-        access_token=create_access_token(
-            user_id=user.id, tenant_id=user.tenant_id, role=user.role
-        ),
-        refresh_token=create_refresh_token(
-            user_id=user.id, tenant_id=user.tenant_id, role=user.role
-        ),
+    tokens = await _issue_token_pair(db, user)
+    record.revoked_at = now
+    record.replaced_by_id = uuid.UUID(str(decode_token(tokens.refresh_token)["jti"]))
+    await db.commit()
+    return tokens
+
+
+async def revoke_refresh_token(db: AsyncSession, refresh_token: str) -> None:
+    """Logout: revoke the presented refresh token. Silently ignores invalid tokens so the
+    endpoint can't be used to probe token validity."""
+    try:
+        jti, user_id, _ = _refresh_token_id(refresh_token)
+    except HTTPException:
+        return
+    await db.execute(
+        update(RefreshToken)
+        .where(
+            RefreshToken.id == jti,
+            RefreshToken.user_id == user_id,
+            RefreshToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=datetime.now(UTC))
     )
+    await db.commit()
+
+
+async def purge_expired_refresh_tokens(db: AsyncSession, *, older_than: timedelta) -> int:
+    result = await db.execute(
+        delete(RefreshToken).where(RefreshToken.expires_at < datetime.now(UTC) - older_than)
+    )
+    await db.commit()
+    return int(result.rowcount or 0)
 
 
 async def create_tenant_user(

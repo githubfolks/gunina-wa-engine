@@ -1,0 +1,166 @@
+"""Push notifications to staff for events that need someone to act."""
+
+import logging
+import uuid
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.tenant import SyncAgent, User, UserRole
+from app.services.push_service import PushProvider
+
+logger = logging.getLogger(__name__)
+
+APPROVER_ROLES = (UserRole.ADMIN.value, UserRole.MANAGER.value)
+
+
+async def notify_users(
+    db: AsyncSession,
+    provider: PushProvider | None,
+    *,
+    tenant_id: uuid.UUID,
+    title: str,
+    body: str,
+    roles: Iterable[str] = (),
+    user_ids: Iterable[uuid.UUID] = (),
+    data: dict[str, str] | None = None,
+) -> int:
+    """Push to active users of a tenant matching any of ``roles`` or ``user_ids``.
+
+    Never raises: a push failure must not break the business action that triggered it.
+    Tokens Expo reports as unregistered are removed from their users. Returns pushes sent.
+    """
+    roles, user_ids = list(roles), list(user_ids)
+    if provider is None or (not roles and not user_ids):
+        return 0
+    try:
+        conditions = []
+        if roles:
+            conditions.append(User.role.in_(roles))
+        if user_ids:
+            conditions.append(User.id.in_(user_ids))
+        users = (
+            await db.execute(
+                select(User).where(
+                    User.tenant_id == tenant_id,
+                    User.is_active.is_(True),
+                    or_(*conditions),
+                )
+            )
+        ).scalars().all()
+        tokens = sorted({t for u in users for t in (u.fcm_tokens or [])})
+        if not tokens:
+            return 0
+
+        result = await provider.send_notification(
+            tokens=tokens, title=title, body=body, data=data
+        )
+        if result.invalid_tokens:
+            invalid = set(result.invalid_tokens)
+            for user in users:
+                kept = [t for t in (user.fcm_tokens or []) if t not in invalid]
+                if len(kept) != len(user.fcm_tokens or []):
+                    user.fcm_tokens = kept
+            await db.commit()
+        return result.sent
+    except Exception as exc:
+        logger.warning(
+            "Push notification failed",
+            extra={"extra_data": {"tenant_id": str(tenant_id), "error": str(exc)}},
+        )
+        return 0
+
+
+async def notify_credit_approval_needed(
+    db: AsyncSession,
+    provider: PushProvider | None,
+    *,
+    tenant_id: uuid.UUID,
+    order_reference: str,
+    total_amount: Decimal,
+    task_id: uuid.UUID,
+) -> int:
+    return await notify_users(
+        db,
+        provider,
+        tenant_id=tenant_id,
+        roles=APPROVER_ROLES,
+        title="Credit approval needed",
+        body=f"Order {order_reference} (Rs.{total_amount}) exceeds the customer's credit limit.",
+        data={"type": "credit_approval", "task_id": str(task_id)},
+    )
+
+
+async def notify_dispatch_task(
+    db: AsyncSession,
+    provider: PushProvider | None,
+    *,
+    tenant_id: uuid.UUID,
+    order_reference: str,
+    task_id: uuid.UUID,
+    assigned_user_id: uuid.UUID | None,
+) -> int:
+    """The customer's sales rep if assigned, otherwise every sales rep."""
+    return await notify_users(
+        db,
+        provider,
+        tenant_id=tenant_id,
+        user_ids=[assigned_user_id] if assigned_user_id else [],
+        roles=() if assigned_user_id else (UserRole.SALES_REP.value,),
+        title="New order to dispatch",
+        body=f"Order {order_reference} is confirmed and ready for dispatch.",
+        data={"type": "dispatch", "task_id": str(task_id)},
+    )
+
+
+async def alert_stale_sync_agents(
+    db: AsyncSession,
+    provider: PushProvider | None,
+    *,
+    stale_after: timedelta,
+) -> int:
+    """Alert tenant admins once per outage for sync agents that stopped heartbeating.
+
+    ``stale_alert_sent_at`` is cleared by the next heartbeat, re-arming the alert.
+    Returns the number of agents alerted.
+    """
+    cutoff = datetime.now(UTC) - stale_after
+    agents = (
+        await db.execute(
+            select(SyncAgent).where(
+                SyncAgent.is_revoked.is_(False),
+                SyncAgent.stale_alert_sent_at.is_(None),
+                or_(
+                    SyncAgent.last_heartbeat_at < cutoff,
+                    # Provisioned but never connected.
+                    SyncAgent.last_heartbeat_at.is_(None) & (SyncAgent.created_at < cutoff),
+                ),
+            )
+        )
+    ).scalars().all()
+    now = datetime.now(UTC)
+    for agent in agents:
+        last_seen = (
+            agent.last_heartbeat_at.strftime("%d %b %H:%M UTC")
+            if agent.last_heartbeat_at
+            else "never"
+        )
+        await notify_users(
+            db,
+            provider,
+            tenant_id=agent.tenant_id,
+            roles=(UserRole.ADMIN.value,),
+            title="Tally sync agent offline",
+            body=(
+                f"'{agent.device_name}' has not checked in (last seen: {last_seen}). "
+                "Orders are not reaching TallyPrime."
+            ),
+            data={"type": "sync_agent_stale", "agent_id": str(agent.id)},
+        )
+        agent.stale_alert_sent_at = now
+    if agents:
+        await db.commit()
+    return len(agents)

@@ -16,11 +16,14 @@ from app.integrations.ai_providers import (
 )
 from app.integrations.whatsapp_client import MetaWhatsAppClient
 from app.services.ai_orchestrator import is_retryable_ai_error, process_ready_webhook_event
+from app.services.auth_service import purge_expired_refresh_tokens
 from app.services.embedding_service import (
     embed_pending_content,
     enqueue_embedding_job,
     tenants_with_pending_embeddings,
 )
+from app.services.notification_service import alert_stale_sync_agents
+from app.services.push_service import get_push_provider
 from app.services.whatsapp_service import (
     fetch_and_store_event_media,
     requeue_stuck_webhook_events,
@@ -67,6 +70,7 @@ async def process_inbound_whatsapp_event(ctx: dict[str, Any], webhook_event_id: 
                 embedding_provider=GeminiEmbeddingAdapter(),
                 wa_client=MetaWhatsAppClient(),
                 final_attempt=attempt >= AI_MAX_ATTEMPTS,
+                push_provider=get_push_provider(),
             )
         except Exception as exc:
             if is_retryable_ai_error(exc) and attempt < AI_MAX_ATTEMPTS:
@@ -123,6 +127,22 @@ async def sweep_pending_embeddings(ctx: dict[str, Any]) -> int:
     return len(tenant_ids)
 
 
+async def alert_stale_sync_agents_job(ctx: dict[str, Any]) -> int:
+    """Cron: push admins once when a tenant's Tally sync agent stops heartbeating."""
+    settings = get_settings()
+    async with AsyncSessionLocal() as db:
+        return await alert_stale_sync_agents(
+            db,
+            get_push_provider(),
+            stale_after=timedelta(minutes=settings.stale_agent_alert_minutes),
+        )
+
+
+async def purge_expired_refresh_tokens_job(ctx: dict[str, Any]) -> int:
+    async with AsyncSessionLocal() as db:
+        return await purge_expired_refresh_tokens(db, older_than=timedelta(days=1))
+
+
 class WorkerSettings:
     functions = [
         ping_job,
@@ -132,6 +152,8 @@ class WorkerSettings:
     cron_jobs = [
         cron(sweep_stuck_webhook_events, second=0),  # every minute
         cron(sweep_pending_embeddings, minute=set(range(0, 60, 10)), second=30),
+        cron(alert_stale_sync_agents_job, minute=set(range(0, 60, 5)), second=15),
+        cron(purge_expired_refresh_tokens_job, hour=3, minute=0, second=45),
     ]
     on_startup = startup
     on_shutdown = shutdown

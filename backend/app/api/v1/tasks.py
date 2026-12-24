@@ -4,14 +4,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_approver, get_current_user
+from app.api.deps import Page, get_current_approver, get_current_user, get_page
 from app.core.database import get_db
 from app.models.audit import AuditLog
 from app.models.order import ErpSyncStatus, Order, Task
 from app.models.tenant import User
 from app.schemas.order import OrderRead, TaskActionRequest, TaskDecisionResponse, TaskRead
 from app.services.dealer_scope import dealer_customer_ids, is_dealer
+from app.services.notification_service import notify_dispatch_task
 from app.services.order_engine import approve_credit_task, reject_credit_task
+from app.services.push_service import PushProvider, get_push_provider
 
 router = APIRouter(tags=["orders-and-tasks"])
 
@@ -22,6 +24,7 @@ async def list_tasks(
     task_status: str | None = Query(default=None, alias="status"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    page: Page = Depends(get_page),
 ) -> list[TaskRead]:
     if is_dealer(current_user):
         raise HTTPException(
@@ -33,7 +36,7 @@ async def list_tasks(
         stmt = stmt.where(Task.task_type == task_type)
     if task_status:
         stmt = stmt.where(Task.status == task_status)
-    stmt = stmt.order_by(Task.created_at.desc())
+    stmt = page.apply(stmt.order_by(Task.created_at.desc()), Task.id)
     tasks = (await db.execute(stmt)).scalars().all()
     return [TaskRead.model_validate(t) for t in tasks]
 
@@ -44,17 +47,27 @@ async def approve_task(
     payload: TaskActionRequest | None = None,
     current_approver: User = Depends(get_current_approver),
     db: AsyncSession = Depends(get_db),
+    push_provider: PushProvider | None = Depends(get_push_provider),
 ) -> TaskDecisionResponse:
-    task, order = await approve_credit_task(
+    task, order, dispatch_task = await approve_credit_task(
         db,
         actor=current_approver,
         task_id=task_id,
         notes=payload.notes if payload else None,
     )
-    return TaskDecisionResponse(
+    response = TaskDecisionResponse(
         task=TaskRead.model_validate(task),
         order=OrderRead.model_validate(order),
     )
+    await notify_dispatch_task(
+        db,
+        push_provider,
+        tenant_id=current_approver.tenant_id,
+        order_reference=order.order_reference,
+        task_id=dispatch_task.id,
+        assigned_user_id=dispatch_task.assigned_user_id,
+    )
+    return response
 
 
 @router.post("/tasks/{task_id}/reject", response_model=TaskDecisionResponse)
@@ -81,6 +94,7 @@ async def list_orders(
     order_status: str | None = Query(default=None, alias="status"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    page: Page = Depends(get_page),
 ) -> list[OrderRead]:
     stmt = select(Order).where(Order.tenant_id == current_user.tenant_id)
     if is_dealer(current_user):
@@ -90,7 +104,7 @@ async def list_orders(
         stmt = stmt.where(Order.customer_id.in_(customer_ids))
     if order_status:
         stmt = stmt.where(Order.status == order_status)
-    stmt = stmt.order_by(Order.created_at.desc())
+    stmt = page.apply(stmt.order_by(Order.created_at.desc()), Order.id)
     orders = (await db.execute(stmt)).scalars().all()
     return [OrderRead.model_validate(o) for o in orders]
 

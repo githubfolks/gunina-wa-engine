@@ -44,8 +44,15 @@ async def enqueue_webhook_event(enqueuer: JobEnqueuer, event_id: uuid.UUID) -> b
         return False
 
 
-def extract_inbound_messages(payload: dict[str, Any]) -> tuple[list[NormalizedInboundMessage], int]:
-    """Parse Meta WhatsApp Cloud API webhook payload into normalized inbound messages."""
+def extract_inbound_messages(
+    payload: dict[str, Any], expected_phone_number_id: str | None = None
+) -> tuple[list[NormalizedInboundMessage], int]:
+    """Parse Meta WhatsApp Cloud API webhook payload into normalized inbound messages.
+
+    When ``expected_phone_number_id`` is set, messages addressed to any other business
+    number (or with no ``metadata.phone_number_id``) are ignored: one Meta app can serve
+    several numbers, and a message to another tenant's number must not become an order here.
+    """
     messages: list[NormalizedInboundMessage] = []
     ignored = 0
 
@@ -58,6 +65,13 @@ def extract_inbound_messages(payload: dict[str, Any]) -> tuple[list[NormalizedIn
             value = change.get("value") or {}
             if not isinstance(value, dict):
                 continue
+            if expected_phone_number_id is not None:
+                metadata = value.get("metadata")
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                if str(metadata.get("phone_number_id") or "") != expected_phone_number_id:
+                    ignored += len(value.get("messages") or [])
+                    continue
 
             for msg in value.get("messages") or []:
                 if not isinstance(msg, dict):
@@ -115,7 +129,7 @@ async def ingest_webhook_payload(
     enqueuer: JobEnqueuer,
 ) -> WebhookAckResponse:
     """Persist new webhook messages idempotently and enqueue them for Layer 2 processing."""
-    messages, ignored = extract_inbound_messages(payload)
+    messages, ignored = extract_inbound_messages(payload, tenant.wa_phone_number_id)
     payload_hash = hashlib.sha256(raw_body).hexdigest()
 
     accepted_ids: list[uuid.UUID] = []

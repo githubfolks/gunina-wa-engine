@@ -5,15 +5,18 @@ from datetime import UTC, datetime
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import String, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
+    Page,
     bearer_scheme,
     get_current_user,
+    get_page,
     load_active_user_from_claims,
     require_roles,
 )
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import (
     INVOICE_DOWNLOAD_TOKEN_TTL,
@@ -82,10 +85,31 @@ async def register_device_token(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    token = payload.fcm_token
+    # A device belongs to whoever signed in last: stop pushing a previous user's
+    # notifications (possibly another tenant's) to this phone.
+    await db.execute(
+        update(User)
+        .where(User.id != current_user.id, User.fcm_tokens.contains([token]))
+        .values(fcm_tokens=User.fcm_tokens.op("-")(literal(token, String)))
+    )
+    limit = get_settings().max_device_tokens_per_user
+    tokens = [t for t in (current_user.fcm_tokens or []) if t != token] + [token]
+    current_user.fcm_tokens = tokens[-limit:]  # keep the most recently registered devices
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/mobile/device-tokens/unregister", status_code=status.HTTP_204_NO_CONTENT)
+async def unregister_device_token(
+    payload: RegisterDeviceTokenRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Called on sign-out so the device stops receiving this user's notifications."""
     tokens = list(current_user.fcm_tokens or [])
-    if payload.fcm_token not in tokens:
-        tokens.append(payload.fcm_token)
-        current_user.fcm_tokens = tokens
+    if payload.fcm_token in tokens:
+        current_user.fcm_tokens = [t for t in tokens if t != payload.fcm_token]
         await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -94,11 +118,13 @@ async def register_device_token(
 async def list_customers(
     current_user: User = Depends(get_ledger_viewer),
     db: AsyncSession = Depends(get_db),
+    page: Page = Depends(get_page),
 ) -> list[CustomerLedgerRead]:
-    stmt = (
+    stmt = page.apply(
         select(Customer)
         .where(Customer.tenant_id == current_user.tenant_id)
-        .order_by(Customer.name.asc())
+        .order_by(Customer.name.asc()),
+        Customer.id,
     )
     customers = (await db.execute(stmt)).scalars().all()
     return [CustomerLedgerRead.model_validate(c) for c in customers]
@@ -108,6 +134,7 @@ async def list_customers(
 async def list_invoices(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    page: Page = Depends(get_page),
 ) -> list[InvoiceRead]:
     stmt = select(Invoice).where(Invoice.tenant_id == current_user.tenant_id)
     if is_dealer(current_user):
@@ -115,7 +142,7 @@ async def list_invoices(
         if not matched_ids:
             return []
         stmt = stmt.where(Invoice.customer_id.in_(matched_ids))
-    stmt = stmt.order_by(Invoice.invoice_date.desc())
+    stmt = page.apply(stmt.order_by(Invoice.invoice_date.desc()), Invoice.id)
     invoices = (await db.execute(stmt)).scalars().all()
     return [InvoiceRead.model_validate(inv) for inv in invoices]
 

@@ -11,6 +11,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.rate_limit import rate_limiter
 from app.main import create_app
+from app.services.push_service import PushResult, get_push_provider
 from app.services.queue import get_job_enqueuer
 
 
@@ -21,6 +22,22 @@ class RecordingJobEnqueuer:
     async def enqueue(self, function_name: str, *args: object, **kwargs: object) -> str:
         self.jobs.append((function_name, args, kwargs))
         return f"test-job-{len(self.jobs)}"
+
+
+class RecordingPushProvider:
+    """Captures pushes instead of calling Expo; tokens in ``dead_tokens`` are reported
+    unregistered like Expo's DeviceNotRegistered."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, object]] = []
+        self.dead_tokens: set[str] = set()
+
+    async def send_notification(
+        self, *, tokens: list[str], title: str, body: str, data: dict[str, str] | None = None
+    ) -> PushResult:
+        self.sent.append({"tokens": sorted(tokens), "title": title, "body": body, "data": data})
+        dead = [t for t in tokens if t in self.dead_tokens]
+        return PushResult(sent=len(tokens) - len(dead), invalid_tokens=dead)
 
 
 @pytest.fixture(scope="session")
@@ -46,7 +63,8 @@ async def db_session(test_database_url: str) -> AsyncGenerator[AsyncSession, Non
             text(
                 "TRUNCATE TABLE audit_logs, sync_logs, tasks, order_items, invoices, "
                 "orders, conversations, webhook_events, customers, catalog_items, "
-                "store_policies, sync_agents, users, tenants RESTART IDENTITY CASCADE"
+                "store_policies, sync_agents, refresh_tokens, users, tenants "
+                "RESTART IDENTITY CASCADE"
             )
         )
         await session.commit()
@@ -60,9 +78,16 @@ def job_enqueuer() -> RecordingJobEnqueuer:
     return RecordingJobEnqueuer()
 
 
+@pytest.fixture
+def push_provider() -> RecordingPushProvider:
+    return RecordingPushProvider()
+
+
 @pytest_asyncio.fixture
 async def client(
-    db_session: AsyncSession, job_enqueuer: RecordingJobEnqueuer
+    db_session: AsyncSession,
+    job_enqueuer: RecordingJobEnqueuer,
+    push_provider: RecordingPushProvider,
 ) -> AsyncGenerator[AsyncClient, None]:
     rate_limiter.reset()
     app = create_app()
@@ -72,6 +97,7 @@ async def client(
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_job_enqueuer] = lambda: job_enqueuer
+    app.dependency_overrides[get_push_provider] = lambda: push_provider
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
         yield async_client

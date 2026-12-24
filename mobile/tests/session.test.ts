@@ -141,3 +141,38 @@ test("offline launch keeps the saved session; revoked one is cleared", async () 
   assert.equal(await revoked.session.restore(), null);
   assert.equal(revoked.storage.value, null);
 });
+
+test("sign-out clears locally first and revokes the refresh token on the server", async () => {
+  const storage = new MemoryStorage();
+  const revoked: string[] = [];
+  const session = new AuthSession({
+    storage,
+    refresh: async () => ({ accessToken: "a", refreshToken: "r" }),
+    onExpired: () => undefined,
+    revoke: async (rt) => {
+      // Local session is already gone by the time the network call runs.
+      assert.equal(storage.value, null);
+      revoked.push(rt);
+    },
+  });
+  await session.start("acme", { accessToken: "access-1", refreshToken: "refresh-1" });
+  await session.signOut();
+  assert.deepEqual(revoked, ["refresh-1"]);
+  assert.equal(session.accessToken, null);
+});
+
+test("sign-out still succeeds when the server cannot be reached", async () => {
+  const storage = new MemoryStorage();
+  const session = new AuthSession({
+    storage,
+    refresh: async () => ({ accessToken: "a", refreshToken: "r" }),
+    onExpired: () => undefined,
+    revoke: async () => {
+      throw new Error("network down");
+    },
+  });
+  await session.start("acme", { accessToken: "access-1", refreshToken: "refresh-1" });
+  await session.signOut();
+  assert.equal(storage.value, null);
+  await assert.rejects(session.withAuth(async () => "x"), SessionExpiredError);
+});
