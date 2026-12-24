@@ -243,6 +243,45 @@ def _invoice_amount(voucher: ET.Element, party: str) -> Decimal:
     return Decimal("0")
 
 
+def _entries(voucher: ET.Element, *tags: str) -> list[ET.Element]:
+    """Entries under the first of ``tags`` the voucher has (Tally may repeat the same lines
+    under both the short and the ALL... tag, so only one is used)."""
+    for tag in tags:
+        found = voucher.findall(tag)
+        if found:
+            return found
+    return []
+
+
+def _invoice_details(voucher: ET.Element, party: str) -> dict[str, list[dict[str, str]]]:
+    """Item lines and the other ledger lines (GST, freight, discount, round-off) of a sales
+    voucher, for the bill copy the cloud sends customers. Charge amounts keep Tally's sign
+    on a sales voucher: positive adds to the bill, negative (e.g. a discount) reduces it."""
+    lines = []
+    for entry in _entries(voucher, "ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST"):
+        name = (entry.findtext("STOCKITEMNAME") or "").strip()
+        if not name:
+            continue
+        lines.append(
+            {
+                "name": name,
+                "quantity": (entry.findtext("BILLEDQTY") or entry.findtext("ACTUALQTY") or "")
+                .strip(),
+                "rate": (entry.findtext("RATE") or "").strip(),
+                "amount": str(abs(_parse_decimal(entry.findtext("AMOUNT")))),
+            }
+        )
+    charges = []
+    for entry in _entries(voucher, "LEDGERENTRIES.LIST", "ALLLEDGERENTRIES.LIST"):
+        name = (entry.findtext("LEDGERNAME") or "").strip()
+        is_party = (entry.findtext("ISPARTYLEDGER") or "").strip().lower() == "yes"
+        amount = _parse_decimal(entry.findtext("AMOUNT"))
+        if not name or is_party or name == party or amount == 0:
+            continue
+        charges.append({"name": name, "amount": str(amount)})
+    return {"lines": lines, "charges": charges}
+
+
 def parse_sales_invoices_xml(xml_text: str) -> list[dict[str, Any]]:
     root = _parse_xml(xml_text)
     invoices: list[dict[str, Any]] = []
@@ -267,6 +306,7 @@ def parse_sales_invoices_xml(xml_text: str) -> list[dict[str, Any]]:
                 "amount": str(_invoice_amount(vch, party)),
                 "tally_ledger_name": party,
                 "order_references": sorted(refs),
+                **_invoice_details(vch, party),
             }
         )
     return invoices

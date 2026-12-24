@@ -250,3 +250,9 @@ class Invoice(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     # Null until a PDF is supplied (Tally's XML interface syncs data, not PDFs).
     pdf_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # {"lines": [{name, quantity, rate, amount}], "charges": [{name, amount}]} from Tally,
+    # for the generated bill copy. Null for invoices synced before lines were sent.
+    # none_as_null: None must be SQL NULL so a re-sync without lines keeps the stored ones.
+    details: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )

@@ -36,6 +36,7 @@ from app.schemas.ai import (
     DraftChangeAction,
     ExtractedLineItem,
 )
+from app.services.bill_pdf import invoice_pdf_bytes
 from app.services.bot_text import customer_language, has_devanagari, localize, t
 from app.services.escalation_service import open_escalation_task
 from app.services.media_storage import MediaStorage, get_media_storage
@@ -82,8 +83,8 @@ class OrchestrationOutcome:
     buttons: list[tuple[str, str]] = field(default_factory=list)
     # Send the reply with the main menu (a WhatsApp list) attached.
     show_menu: bool = False
-    # A stored file sent after the reply: (media object key, filename, caption).
-    document: tuple[str, str, str] | None = None
+    # A PDF sent after the reply: (its bytes, filename, caption).
+    document: tuple[bytes, str, str] | None = None
 
 
 CONFIRM_PROMPT = t("confirm_prompt", "en")
@@ -430,6 +431,7 @@ async def process_ready_webhook_event(
         )
         return outcome
 
+    media_storage = storage or get_media_storage()
     try:
         if event.message_type == "interactive":
             outcome = await _handle_reply_tap(
@@ -439,6 +441,7 @@ async def process_ready_webhook_event(
                 conv=conv,
                 event=event,
                 embedding_provider=embedding_provider,
+                storage=media_storage,
             )
         elif (choice := LANGUAGE_KEYWORDS.get(_whole_message(event) or "")) is not None:
             _learn_language(customer, choice, source="customer")
@@ -463,7 +466,7 @@ async def process_ready_webhook_event(
                 catalog_context=catalog_context,
                 stt_provider=stt_provider,
                 extraction_provider=extraction_provider,
-                storage=storage or get_media_storage(),
+                storage=media_storage,
             )
             if extraction.language in ("en", "hi"):
                 _learn_language(customer, extraction.language, source="auto")
@@ -475,6 +478,7 @@ async def process_ready_webhook_event(
                 event=event,
                 extraction=extraction,
                 embedding_provider=embedding_provider,
+                storage=media_storage,
             )
     except (AIProviderError, FileNotFoundError, ValueError) as exc:
         await _handle_ai_failure(
@@ -507,10 +511,7 @@ async def process_ready_webhook_event(
         tenant, customer.whatsapp_phone, outcome, wa_client, customer_language(customer)
     )
     if outcome.document is not None:
-        await _send_document(
-            tenant, customer.whatsapp_phone, outcome.document, wa_client,
-            storage or get_media_storage(),
-        )
+        await _send_document(tenant, customer.whatsapp_phone, outcome.document, wa_client)
     await _notify_staff_of_new_order(db, push_provider, tenant_id=tenant.id, outcome=outcome)
     if outcome.escalation_task_id is not None:
         await notify_escalation(
@@ -746,6 +747,7 @@ async def _apply_state_transition(
     event: WebhookEvent,
     extraction: AIExtractionResult,
     embedding_provider: EmbeddingProvider | None,
+    storage: MediaStorage,
 ) -> OrchestrationOutcome:
     lang = customer_language(customer)
     if extraction.intent == CustomerIntent.CANCEL_ORDER:
@@ -766,7 +768,8 @@ async def _apply_state_transition(
 
     if extraction.intent == CustomerIntent.INVOICE_REQUEST:
         return await _bills_reply(
-            db, tenant=tenant, customer=customer, conv=conv, bill_number=extraction.query_text
+            db, tenant=tenant, customer=customer, conv=conv, storage=storage,
+            bill_number=extraction.query_text,
         )
 
     if extraction.intent == CustomerIntent.POLICY_INQUIRY:
@@ -974,6 +977,7 @@ async def _handle_reply_tap(
     conv: Conversation,
     event: WebhookEvent,
     embedding_provider: EmbeddingProvider | None,
+    storage: MediaStorage,
 ) -> OrchestrationOutcome:
     """Act on a tapped button or menu row. Deterministic: the AI is never asked."""
     reply_id = event.interactive_reply_id or ""
@@ -1044,7 +1048,9 @@ async def _handle_reply_tap(
     if reply_id == MENU_BALANCE:
         return await _balance_reply(db, tenant=tenant, customer=customer, conv=conv)
     if reply_id == MENU_BILLS:
-        return await _bills_reply(db, tenant=tenant, customer=customer, conv=conv)
+        return await _bills_reply(
+            db, tenant=tenant, customer=customer, conv=conv, storage=storage
+        )
     if reply_id == MENU_STAFF:
         return OrchestrationOutcome(
             reply_text=t("staff", lang), conversation_state=conv.state, escalated=True
@@ -1363,10 +1369,12 @@ async def _bills_reply(
     tenant: Tenant,
     customer: Customer,
     conv: Conversation,
+    storage: MediaStorage,
     bill_number: str | None = None,
 ) -> OrchestrationOutcome:
-    """The customer's recent bills; the PDF of the asked-for bill (else the latest) is sent
-    after the list when one has been uploaded. Only this customer's bills are ever shown."""
+    """The customer's recent bills, then the PDF of the asked-for bill (else the latest):
+    the uploaded PDF, or a bill copy generated from its Tally lines. Only this customer's
+    bills are ever shown."""
     lang = customer_language(customer)
     mine = (Invoice.tenant_id == tenant.id, Invoice.customer_id == customer.id)
     recent = list(
@@ -1409,10 +1417,11 @@ async def _bills_reply(
         )
 
     document = None
-    if wanted is not None and wanted.pdf_object_key:
+    pdf = await invoice_pdf_bytes(db, wanted, storage) if wanted is not None else None
+    if wanted is not None and pdf is not None:
         lines.append(t("bill_pdf_attached", lang, number=wanted.tally_voucher_no))
         document = (
-            wanted.pdf_object_key,
+            pdf,
             _bill_filename(wanted.tally_voucher_no),
             t("bill_caption", lang, number=wanted.tally_voucher_no),
         )
@@ -1426,19 +1435,17 @@ async def _bills_reply(
 async def _send_document(
     tenant: Tenant,
     to_phone: str | None,
-    document: tuple[str, str, str],
+    document: tuple[bytes, str, str],
     wa_client: MetaWhatsAppClient | None,
-    storage: MediaStorage,
 ) -> None:
-    """Upload a stored file to Meta and send it. Failures are logged, never raised: the
+    """Upload a PDF to Meta and send it. Failures are logged, never raised: the
     customer already has the text reply."""
     if wa_client is None or not to_phone:
         return
     if not tenant.wa_phone_number_id or not tenant.wa_access_token_enc:
         return
-    object_key, filename, caption = document
+    data, filename, caption = document
     try:
-        data = await storage.get_bytes(object_key)
         token = decrypt_secret(tenant.wa_access_token_enc)
         media_id = await wa_client.upload_media(
             phone_number_id=tenant.wa_phone_number_id,

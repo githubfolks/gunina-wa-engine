@@ -283,6 +283,14 @@ async def sync_inbound_invoices(
 
         voucher_no = inv.tally_voucher_no.strip()
         voucher_guid = (inv.tally_voucher_guid or "").strip() or None
+        details = (
+            {
+                "lines": [line.model_dump(mode="json") for line in inv.lines],
+                "charges": [charge.model_dump(mode="json") for charge in inv.charges],
+            }
+            if inv.lines or inv.charges
+            else None
+        )
 
         stored_key: str | None = None
         if inv.pdf_base64:
@@ -331,6 +339,7 @@ async def sync_inbound_invoices(
             invoice_date=inv.invoice_date,
             amount=inv.amount,
             pdf_object_key=stored_key,
+            details=details,
         )
         # Re-syncing a voucher (every cycle re-sends recent invoices, or it was amended)
         # updates the row; an existing PDF or order link is kept if this sync has none.
@@ -343,6 +352,7 @@ async def sync_inbound_invoices(
             "pdf_object_key": func.coalesce(
                 insert.excluded.pdf_object_key, Invoice.pdf_object_key
             ),
+            "details": func.coalesce(insert.excluded.details, Invoice.details),
             "updated_at": datetime.now(UTC),
         }
         if voucher_guid:

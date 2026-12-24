@@ -50,11 +50,13 @@ class InvoiceRead(BaseModel):
     invoice_date: date
     amount: Decimal
     pdf_object_key: str | None = Field(default=None, exclude=True)
+    details: dict[str, Any] | None = Field(default=None, exclude=True)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
     def has_pdf(self) -> bool:
-        return bool(self.pdf_object_key)
+        """An uploaded PDF, or Tally lines to generate a bill copy from."""
+        return bool(self.pdf_object_key or self.details)
 
 
 class InvoiceDownloadLink(BaseModel):

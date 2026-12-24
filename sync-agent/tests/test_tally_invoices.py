@@ -73,7 +73,40 @@ def test_invoice_is_parsed_with_party_total_and_linked_order_numbers() -> None:
         "amount": "1416.00",  # the party line, not the tax line
         "tally_ledger_name": "Sharma Kirana",
         "order_references": ["ORD-AAA111", "ORD-BBB222"],
+        "lines": [
+            {"name": "Desi Ghee 1L", "quantity": "", "rate": "", "amount": "0"},
+            {"name": "Desi Ghee 1L", "quantity": "", "rate": "", "amount": "0"},
+        ],
+        "charges": [{"name": "Output GST", "amount": "216.00"}],
     }
+
+
+def test_invoice_lines_and_charges_for_the_bill_copy() -> None:
+    voucher = (
+        '<VOUCHER VCHTYPE="Sales"><GUID>g-9</GUID><DATE>20261207</DATE>'
+        "<VOUCHERNUMBER>S/107</VOUCHERNUMBER><PARTYLEDGERNAME>Sharma Kirana</PARTYLEDGERNAME>"
+        "<ISCANCELLED>No</ISCANCELLED>"
+        # The same ledger lines under both tags: counted once.
+        + "".join(
+            f"<{tag}><LEDGERNAME>Sharma Kirana</LEDGERNAME><ISPARTYLEDGER>Yes</ISPARTYLEDGER>"
+            f"<AMOUNT>-1416.00</AMOUNT></{tag}>"
+            f"<{tag}><LEDGERNAME>CGST 9%</LEDGERNAME><AMOUNT>108.00</AMOUNT></{tag}>"
+            f"<{tag}><LEDGERNAME>SGST 9%</LEDGERNAME><AMOUNT>108.00</AMOUNT></{tag}>"
+            f"<{tag}><LEDGERNAME>Round Off</LEDGERNAME><AMOUNT>0.00</AMOUNT></{tag}>"
+            for tag in ("LEDGERENTRIES.LIST", "ALLLEDGERENTRIES.LIST")
+        )
+        + "<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Desi Ghee 1L</STOCKITEMNAME>"
+        "<RATE>600.00/TIN</RATE><AMOUNT>1200.00</AMOUNT>"
+        "<ACTUALQTY> 2 TIN</ACTUALQTY><BILLEDQTY> 2 TIN</BILLEDQTY>"
+        "</ALLINVENTORYENTRIES.LIST></VOUCHER>"
+    )
+    [inv] = parse_sales_invoices_xml(_envelope(voucher))
+    assert inv["lines"] == [
+        {"name": "Desi Ghee 1L", "quantity": "2 TIN", "rate": "600.00/TIN", "amount": "1200.00"}
+    ]
+    assert inv["charges"] == [
+        {"name": "CGST 9%", "amount": "108.00"}, {"name": "SGST 9%", "amount": "108.00"},
+    ]
 
 
 def test_cancelled_and_incomplete_vouchers_are_skipped() -> None:

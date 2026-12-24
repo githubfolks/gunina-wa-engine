@@ -41,6 +41,7 @@ from app.schemas.mobile import (
     TenantBrandingResponse,
 )
 from app.schemas.order import TaskRead
+from app.services.bill_pdf import invoice_pdf_bytes
 from app.services.dealer_scope import dealer_customer_ids, is_dealer
 from app.services.media_storage import MediaStorage, get_media_storage
 
@@ -344,7 +345,7 @@ async def create_invoice_download_link(
 ) -> InvoiceDownloadLink:
     """Return a short-lived link the app can open in the system browser / PDF viewer."""
     inv = await _get_visible_invoice(db, current_user, invoice_id)
-    if not inv.pdf_object_key:
+    if not inv.pdf_object_key and not inv.details:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_PDF_DETAIL)
     token = create_invoice_download_token(
         user_id=current_user.id,
@@ -368,14 +369,14 @@ async def download_invoice_pdf(
     # Permissions are re-checked on every download, so a link stops working if the user is
     # deactivated or loses access to the invoice.
     inv = await _get_visible_invoice(db, current_user, invoice_id)
-    if not inv.pdf_object_key:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_PDF_DETAIL)
     try:
-        pdf_bytes = await storage.get_bytes(inv.pdf_object_key)
+        pdf_bytes = await invoice_pdf_bytes(db, inv, storage)
     except FileNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Invoice PDF file not available"
         ) from exc
+    if pdf_bytes is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_PDF_DETAIL)
 
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", inv.tally_voucher_no) or "invoice"
     return Response(

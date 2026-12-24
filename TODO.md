@@ -73,8 +73,12 @@ work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
 
 - [ ] **Cloud media storage** (S3 / GCS) behind `MediaStorage`, needed for more than one API or
       worker server.
-- [ ] **Invoice PDFs:** print from Tally on the client PC, or generate in the cloud from synced
-      data. The cloud already accepts `pdf_base64`.
+- [x] **Invoice PDFs.** The sync agent now sends each bill's item and charge lines; the cloud
+      generates a "bill copy" PDF from them (marked as not the tax invoice, total = Tally's)
+      for WhatsApp and the app. An uploaded PDF (`pdf_base64`) still takes priority. Bills
+      synced before the agent update get lines on the next sync within the lookback window.
+- [ ] **Bill copy details:** distributor address and GSTIN, customer GSTIN and HSN codes
+      (not synced today), and a Unicode font for Devanagari item names (shown as "?").
 - [ ] **Deleted items and customers in Tally:** deactivate them in Gunina.
 - [ ] **Partial and cancelled invoices:** adjust credit exposure instead of treating one invoice
       as covering the whole order for good.
