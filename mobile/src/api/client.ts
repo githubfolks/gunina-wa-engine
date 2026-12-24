@@ -124,20 +124,25 @@ export const apiClient = {
       body: notes ? { notes } : {},
     }),
 
-  completeOperationalTask: (
+  /** Move a dispatch task's order one step forward; the task closes on "delivered". */
+  advanceFulfilment: (
     token: string,
     taskId: string,
-    orderStatus?: "packed" | "dispatched" | "delivered",
-    proofOfDeliveryUrl?: string
+    orderStatus: "packed" | "dispatched" | "delivered",
+    notes?: string
   ) =>
     request<TaskItem>(`/tasks/${taskId}/status`, {
       method: "PATCH",
       token,
-      body: {
-        status: "completed",
-        order_status: orderStatus,
-        proof_of_delivery_url: proofOfDeliveryUrl,
-      },
+      body: { order_status: orderStatus, notes },
+    }),
+
+  /** Close an escalation task once the customer has been helped. */
+  resolveEscalation: (token: string, taskId: string, notes: string) =>
+    request<TaskItem>(`/tasks/${taskId}/status`, {
+      method: "PATCH",
+      token,
+      body: { status: "completed", notes },
     }),
 
   listCustomers: (token: string) => request<CustomerLedger[]>("/customers", { token }),

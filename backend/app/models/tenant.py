@@ -41,6 +41,11 @@ class Tenant(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     wa_app_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     wa_verify_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     branding_config: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    # Meta-approved template for order updates sent outside WhatsApp's 24h reply window.
+    wa_order_update_template: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    wa_template_language: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="en", server_default="en"
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 

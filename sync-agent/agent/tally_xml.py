@@ -1,7 +1,7 @@
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from xml.sax.saxutils import escape
@@ -89,7 +89,7 @@ def build_export_stock_items_xml(company_name: str) -> str:
         "<TDL><TDLMESSAGE>"
         '<COLLECTION NAME="List of Stock Items">'
         "<TYPE>Stock Item</TYPE>"
-        "<FETCH>GUID,NAME,BASEUNITS,CLOSINGBALANCE,STANDARDPRICE,PARTNO</FETCH>"
+        "<FETCH>GUID,NAME,BASEUNITS,CLOSINGBALANCE,STANDARDPRICELIST,PARTNO</FETCH>"
         "</COLLECTION></TDLMESSAGE></TDL>"
         "</DESC></BODY></ENVELOPE>"
     )
@@ -114,7 +114,38 @@ def build_export_debtors_xml(company_name: str) -> str:
     )
 
 
-def parse_stock_items_xml(xml_text: str) -> list[dict[str, Any]]:
+def _parse_tally_date(raw: str | None) -> date | None:
+    try:
+        return datetime.strptime((raw or "").strip(), "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def standard_selling_rate(stock_item: ET.Element, today: date | None = None) -> Decimal:
+    """The stock item's standard selling rate in force today.
+
+    Tally keeps selling rates as a dated list (``STANDARDPRICELIST.LIST`` with ``DATE`` and
+    ``RATE`` such as ``"1,250.00/Nos"``); a rate applies from its date onwards. Returns 0
+    when no rate is set, which the cloud treats as "not orderable" rather than free.
+    """
+    on = today or date.today()
+    best_date: date | None = None
+    best_rate = Decimal("0")
+    for entry in stock_item.findall("STANDARDPRICELIST.LIST"):
+        rate_text = entry.findtext("RATE")
+        if not rate_text or not rate_text.strip():
+            continue
+        applies_from = _parse_tally_date(entry.findtext("DATE"))
+        if applies_from is not None and applies_from > on:
+            continue  # future price revision, not yet in force
+        # Undated entries count as the oldest rate.
+        if best_date is None or (applies_from is not None and applies_from >= best_date):
+            best_date = applies_from or date.min
+            best_rate = abs(_parse_decimal(rate_text))
+    return best_rate
+
+
+def parse_stock_items_xml(xml_text: str, today: date | None = None) -> list[dict[str, Any]]:
     root = _parse_xml(xml_text)
     items: list[dict[str, Any]] = []
     for elem in root.findall(".//STOCKITEM"):
@@ -125,7 +156,7 @@ def parse_stock_items_xml(xml_text: str) -> list[dict[str, Any]]:
         guid = (elem.findtext("GUID") or "").strip() or None
         unit = (elem.findtext("BASEUNITS") or "PCS").strip()
         stock_qty = _parse_decimal(elem.findtext("CLOSINGBALANCE"))
-        base_price = _parse_decimal(elem.findtext("STANDARDPRICE"))
+        base_price = standard_selling_rate(elem, today)
         items.append(
             {
                 "sku": sku,

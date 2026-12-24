@@ -26,6 +26,11 @@ class CustomerLedgerRead(BaseModel):
     credit_limit: Decimal
     ledger_balance: Decimal
     last_synced_at: datetime | None
+    assigned_sales_rep_id: uuid.UUID | None = None
+
+
+class AssignSalesRepRequest(BaseModel):
+    sales_rep_id: uuid.UUID | None  # None unassigns
 
 
 class InvoiceRead(BaseModel):
@@ -45,7 +50,11 @@ class InvoiceDownloadLink(BaseModel):
 
 
 class TaskStatusUpdateRequest(BaseModel):
-    status: Literal["completed"]
+    """Dispatch tasks: send ``order_status`` to move the order forward; the task completes
+    when the order is delivered (``status`` is ignored). Escalation tasks: send
+    ``status: completed`` (with notes)."""
+
+    status: Literal["completed"] | None = None
     order_status: Literal["packed", "dispatched", "delivered"] | None = None
     proof_of_delivery_url: str | None = Field(default=None, max_length=512)
     notes: str | None = Field(default=None, max_length=500)

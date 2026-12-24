@@ -45,6 +45,12 @@ class Settings(BaseSettings):
     # Policy answers are only sent when the best match is at least this close (cosine
     # distance, 0 = identical). Tune per embedding model; looser risks off-topic answers.
     policy_max_cosine_distance: float = Field(default=0.35, gt=0.0, lt=2.0)
+    # Below this AI confidence an order is neither drafted nor confirmed.
+    ai_min_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    # An unconfirmed draft older than this is discarded instead of being confirmed.
+    draft_expiry_hours: int = Field(default=24, ge=1)
+    # Processing runs per inbound message before it is marked failed and the customer told.
+    max_event_attempts: int = Field(default=5, ge=1)
 
     # Webhook events stuck in queued/ready_for_ai longer than this are re-enqueued
     stuck_webhook_event_minutes: int = 5

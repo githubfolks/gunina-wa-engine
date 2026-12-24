@@ -101,6 +101,10 @@ async def price_draft_items(
         if item is None:
             unmapped.append(req.raw_item_name)
             continue
+        if Decimal(item.base_price) <= 0:
+            # No selling rate set in Tally: never quote or order an item at Rs.0.
+            unmapped.append(f"{req.raw_item_name} (price not available)")
+            continue
 
         unit_price = _money(Decimal(item.base_price))
         line_total = _money(Decimal(req.quantity) * unit_price)
@@ -240,6 +244,7 @@ async def finalize_confirmed_order(
         task = Task(
             tenant_id=tenant.id,
             order_id=order.id,
+            customer_id=customer.id,
             task_type=TaskType.CREDIT_APPROVAL.value,
             assigned_role=UserRole.MANAGER.value,
             status=TaskStatus.OPEN.value,
@@ -252,6 +257,7 @@ async def finalize_confirmed_order(
         task = Task(
             tenant_id=tenant.id,
             order_id=order.id,
+            customer_id=customer.id,
             task_type=TaskType.DISPATCH.value,
             assigned_role=UserRole.SALES_REP.value,
             assigned_user_id=customer.assigned_sales_rep_id,
@@ -343,6 +349,7 @@ async def approve_credit_task(
     dispatch_task = Task(
         tenant_id=actor.tenant_id,
         order_id=order.id,
+        customer_id=customer.id,
         task_type=TaskType.DISPATCH.value,
         assigned_role=UserRole.SALES_REP.value,
         assigned_user_id=customer.assigned_sales_rep_id,

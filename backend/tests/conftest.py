@@ -1,5 +1,8 @@
+import json
 from collections.abc import AsyncGenerator
+from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -10,6 +13,7 @@ from sqlalchemy.pool import NullPool
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.rate_limit import rate_limiter
+from app.integrations.whatsapp_client import MetaWhatsAppClient, get_whatsapp_client
 from app.main import create_app
 from app.services.push_service import PushResult, get_push_provider
 from app.services.queue import get_job_enqueuer
@@ -38,6 +42,23 @@ class RecordingPushProvider:
         self.sent.append({"tokens": sorted(tokens), "title": title, "body": body, "data": data})
         dead = [t for t in tokens if t in self.dead_tokens]
         return PushResult(sent=len(tokens) - len(dead), invalid_tokens=dead)
+
+
+class FakeMetaAPI:
+    """Stands in for Meta's Cloud API: records every message the app sends."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/messages"):
+            self.sent.append(json.loads(req.content))
+            return httpx.Response(200, json={"messages": [{"id": f"wamid.OUT{len(self.sent)}"}]})
+        return httpx.Response(404)
+
+    @property
+    def texts(self) -> list[str]:
+        return [m["text"]["body"] for m in self.sent if m.get("type") == "text"]
 
 
 @pytest.fixture(scope="session")
@@ -83,11 +104,23 @@ def push_provider() -> RecordingPushProvider:
     return RecordingPushProvider()
 
 
+@pytest.fixture
+def meta_api() -> FakeMetaAPI:
+    return FakeMetaAPI()
+
+
+@pytest_asyncio.fixture
+async def wa_client(meta_api: FakeMetaAPI) -> AsyncGenerator[MetaWhatsAppClient, None]:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(meta_api.handler)) as http:
+        yield MetaWhatsAppClient(base_url="https://graph.test", http_client=http)
+
+
 @pytest_asyncio.fixture
 async def client(
     db_session: AsyncSession,
     job_enqueuer: RecordingJobEnqueuer,
     push_provider: RecordingPushProvider,
+    wa_client: MetaWhatsAppClient,
 ) -> AsyncGenerator[AsyncClient, None]:
     rate_limiter.reset()
     app = create_app()
@@ -98,6 +131,7 @@ async def client(
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_job_enqueuer] = lambda: job_enqueuer
     app.dependency_overrides[get_push_provider] = lambda: push_provider
+    app.dependency_overrides[get_whatsapp_client] = lambda: wa_client
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
         yield async_client

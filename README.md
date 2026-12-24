@@ -5,7 +5,7 @@ Multi-tenant SaaS platform automating WhatsApp-based B2B order taking for Indian
 ## Implemented Architecture (Phases 0–4)
 - **Layer 1 (`backend/`):** FastAPI + direct Meta WhatsApp Cloud API gateway (`X-Hub-Signature-256` HMAC validation, idempotent `webhook_events`, async ARQ handoff, 2-step media download, outbound text & template dispatch).
 - **Layer 2 (`backend/`):** Multimodal AI Brain (Sarvam AI `saaras:v4` STT for Hindi/Hinglish `.ogg` audio + Google Gemini `generateContent` structured JSON & `embedContent` 768-dim vectors), tenant-scoped PostgreSQL `pgvector` RAG, deterministic pricing (`BR-01`), concurrent credit-limit `pending_approval` gating (`BR-02`), and stale ERP snapshot handling (`BR-03`).
-- **Layer 3 (`sync-agent/`):** Standalone Python Windows Sync Agent with TallyPrime HTTP Port `9000` XML export (Stock Items & Sundry Debtors) and idempotent Sales Order write-back, persistent SQLite offline queue, and NSSM Windows Service installer (`sync-agent/windows/install_service.ps1`).
+- **Layer 3 (`sync-agent/`):** Standalone Python Windows Sync Agent with TallyPrime HTTP Port `9000` XML export (Stock Items & Sundry Debtors) and idempotent Sales Order write-back, persistent SQLite offline queue, and NSSM Windows Service installer (`sync-agent/windows/install_service.ps1`). Client setup: [docs/TALLY_SYNC_AGENT_SETUP.md](docs/TALLY_SYNC_AGENT_SETUP.md).
 - **Layer 4 (`mobile/`):** White-label React Native (Expo + TypeScript) companion app with dynamic tenant branding, RBAC screens (`Approvals`, `Orders` with Tally write-back badges, `Tasks`, `Invoices` PDF download), and FCM/APNs push token registration.
 
 ## Local Prerequisites

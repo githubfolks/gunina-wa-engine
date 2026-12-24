@@ -131,38 +131,66 @@ async def sync_inbound_customers(
     errors: list[str] = []
 
     for cust in customers:
+        name = cust.name.strip()
         phone = normalize_phone(cust.whatsapp_phone)
         if len(phone) < 8:
             failed += 1
-            errors.append(f"Invalid phone for customer {cust.name.strip()}")
+            errors.append(f"Invalid phone for customer {name}")
             continue
-        stmt = (
-            pg_insert(Customer)
-            .values(
-                id=uuid.uuid4(),
-                tenant_id=agent.tenant_id,
-                whatsapp_phone=phone,
-                name=cust.name.strip(),
-                tally_ledger_guid=cust.tally_ledger_guid,
-                tally_ledger_name=cust.tally_ledger_name or cust.name.strip(),
-                credit_limit=cust.credit_limit,
-                ledger_balance=cust.ledger_balance,
-                last_synced_at=now,
+        guid = (cust.tally_ledger_guid or "").strip() or None
+        ledger_name = cust.tally_ledger_name or name
+
+        # A Tally ledger is identified by its GUID, so a changed mobile number updates the
+        # same customer. Falls back to the phone for ledgers without a GUID.
+        by_guid = None
+        if guid:
+            by_guid = (
+                await db.execute(
+                    select(Customer)
+                    .where(
+                        Customer.tenant_id == agent.tenant_id,
+                        Customer.tally_ledger_guid == guid,
+                    )
+                    .order_by(Customer.last_synced_at.desc().nulls_last())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        by_phone = (
+            await db.execute(
+                select(Customer).where(
+                    Customer.tenant_id == agent.tenant_id, Customer.whatsapp_phone == phone
+                )
             )
-            .on_conflict_do_update(
-                constraint="uq_customers_tenant_wa_phone",
-                set_={
-                    "name": cust.name.strip(),
-                    "tally_ledger_guid": cust.tally_ledger_guid,
-                    "tally_ledger_name": cust.tally_ledger_name or cust.name.strip(),
-                    "credit_limit": cust.credit_limit,
-                    "ledger_balance": cust.ledger_balance,
-                    "last_synced_at": now,
-                    "updated_at": now,
-                },
+        ).scalar_one_or_none()
+
+        owner = by_phone
+        if by_guid is not None and by_phone is not None and by_phone.id != by_guid.id:
+            owner = None  # phone held by a different customer
+        elif by_guid is None and by_phone is not None:
+            other_guid = by_phone.tally_ledger_guid
+            if guid and other_guid and other_guid != guid:
+                owner = None  # another ledger already uses this mobile
+        if by_phone is not None and owner is None:
+            # Never merge two ledgers: their balances and limits would overwrite each other.
+            failed += 1
+            errors.append(
+                f"Mobile {phone} of ledger '{ledger_name}' is already used by ledger "
+                f"'{by_phone.tally_ledger_name or by_phone.name}'"
             )
-        )
-        await db.execute(stmt)
+            continue
+
+        customer = by_guid or by_phone
+        if customer is None:
+            customer = Customer(id=uuid.uuid4(), tenant_id=agent.tenant_id)
+            db.add(customer)
+        customer.whatsapp_phone = phone
+        customer.name = name
+        customer.tally_ledger_guid = guid or customer.tally_ledger_guid
+        customer.tally_ledger_name = ledger_name
+        customer.credit_limit = cust.credit_limit
+        customer.ledger_balance = cust.ledger_balance
+        customer.last_synced_at = now
+        await db.flush()  # later rows in this batch must see this one
         processed += 1
 
     agent.last_inbound_sync_at = now

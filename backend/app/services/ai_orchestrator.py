@@ -1,13 +1,14 @@
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.phone import normalize_phone
 from app.core.security import decrypt_secret
 from app.integrations.ai_providers import (
@@ -21,10 +22,12 @@ from app.models.catalog import Customer
 from app.models.order import Conversation, ConversationState, WebhookEvent
 from app.models.tenant import Tenant
 from app.schemas.ai import AIExtractionResult, CustomerIntent, ExtractedLineItem
+from app.services.escalation_service import open_escalation_task
 from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.notification_service import (
     notify_credit_approval_needed,
     notify_dispatch_task,
+    notify_escalation,
 )
 from app.services.order_engine import (
     PricedDraftResult,
@@ -54,6 +57,50 @@ class OrchestrationOutcome:
     task_id: uuid.UUID | None = None
     task_assigned_user_id: uuid.UUID | None = None
     order_total: Decimal | None = None
+    # Set when this message opened a new escalation task (staff are pushed after commit).
+    escalation_task_id: uuid.UUID | None = None
+
+
+CONFIRM_PROMPT = "Please reply CONFIRM to place your order, or CANCEL to discard it."
+DRAFT_EXPIRED_REPLY = (
+    "Your earlier draft order has expired, so nothing was placed. "
+    "Please send your item list again."
+)
+PRICE_CHANGED_PREFIX = "Prices have changed since your last summary. Updated order:"
+
+
+def _draft_payload(priced: PricedDraftResult) -> dict[str, object]:
+    return {
+        "items": [
+            {
+                "sku": p.sku,
+                "quantity": str(p.quantity),
+                "unit": p.unit,
+                "unit_price": str(p.unit_price),
+            }
+            for p in priced.priced_items
+        ],
+        "subtotal": str(priced.subtotal),
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def _draft_expired(draft: dict[str, object], now: datetime) -> bool:
+    """Drafts without a timestamp predate expiry tracking and count as expired."""
+    try:
+        created = datetime.fromisoformat(str(draft["created_at"]))
+    except (KeyError, ValueError):
+        return True
+    return now - created > timedelta(hours=get_settings().draft_expiry_hours)
+
+
+def _prices_changed(draft: dict[str, object], priced: PricedDraftResult) -> bool:
+    quoted = {
+        str(i["sku"]): Decimal(str(i.get("unit_price", "-1")))
+        for i in draft.get("items", [])  # type: ignore[union-attr]
+    }
+    current = {p.sku: p.unit_price for p in priced.priced_items}
+    return quoted != current or str(draft.get("subtotal")) != str(priced.subtotal)
 
 
 def _format_confirmation_summary(priced: PricedDraftResult) -> str:
@@ -217,8 +264,21 @@ async def process_ready_webhook_event(
             exc=exc,
             final_attempt=final_attempt,
             wa_client=wa_client,
+            push_provider=push_provider,
         )
         raise
+
+    if outcome.escalated:
+        escalation = await open_escalation_task(
+            db,
+            tenant_id=tenant.id,
+            customer=customer,
+            customer_message=event.text_body or f"[{event.message_type} message]",
+            bot_reply=outcome.reply_text,
+        )
+        if escalation.created:
+            outcome.escalation_task_id = escalation.task.id
+            outcome.task_assigned_user_id = escalation.task.assigned_user_id
 
     event.processing_status = "processed"
     event.error_message = None
@@ -226,6 +286,15 @@ async def process_ready_webhook_event(
 
     await _send_reply_if_configured(tenant, customer.whatsapp_phone, outcome.reply_text, wa_client)
     await _notify_staff_of_new_order(db, push_provider, tenant_id=tenant.id, outcome=outcome)
+    if outcome.escalation_task_id is not None:
+        await notify_escalation(
+            db,
+            push_provider,
+            tenant_id=tenant.id,
+            customer_name=customer.name,
+            task_id=outcome.escalation_task_id,
+            assigned_user_id=outcome.task_assigned_user_id,
+        )
     return outcome
 
 
@@ -269,9 +338,10 @@ async def _handle_ai_failure(
     exc: BaseException,
     final_attempt: bool,
     wa_client: MetaWhatsAppClient | None,
+    push_provider: PushProvider | None = None,
 ) -> None:
-    """Discard partial work from this message, record the failure, and tell the customer
-    when no retry will follow.
+    """Discard partial work from this message and record the failure; when no retry will
+    follow, tell the customer and hand the conversation to staff.
 
     Note: the rollback expires every object loaded in ``db``; callers must not read ORM
     attributes from this session afterwards without re-selecting (the worker doesn't).
@@ -287,8 +357,19 @@ async def _handle_ai_failure(
             }
         },
     )
-    await db.rollback()  # drops any flushed draft/order changes and releases row locks
+    if not will_retry:
+        await fail_event(
+            db,
+            webhook_event_id=webhook_event_id,
+            status="ai_failed",
+            error=str(exc),
+            reply_text=AI_FAILURE_REPLY,
+            wa_client=wa_client,
+            push_provider=push_provider,
+        )
+        return
 
+    await db.rollback()  # drops any flushed draft/order changes and releases row locks
     event = (
         await db.execute(
             select(WebhookEvent)
@@ -296,19 +377,81 @@ async def _handle_ai_failure(
             .execution_options(populate_existing=True)
         )
     ).scalar_one()
-    event.processing_status = "ready_for_ai" if will_retry else "ai_failed"
+    event.processing_status = "ready_for_ai"
     event.error_message = str(exc)[:2000]
     await db.commit()
 
-    if not will_retry:
-        tenant = (
-            await db.execute(
-                select(Tenant)
-                .where(Tenant.id == event.tenant_id)
-                .execution_options(populate_existing=True)
+
+async def fail_event(
+    db: AsyncSession,
+    *,
+    webhook_event_id: uuid.UUID,
+    status: str,
+    error: str,
+    reply_text: str,
+    wa_client: MetaWhatsAppClient | None,
+    push_provider: PushProvider | None = None,
+) -> None:
+    """Give up on an inbound message: mark it failed, reply to the customer and open (or add
+    to) an escalation task so a person follows up. Discards uncommitted work in ``db``.
+    A message that was meanwhile processed by another run is left alone.
+    """
+    await db.rollback()
+    event = (
+        await db.execute(
+            select(WebhookEvent)
+            .where(WebhookEvent.id == webhook_event_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    if event.processing_status == "processed":
+        await db.commit()
+        return
+    event.processing_status = status
+    event.error_message = error[:2000]
+
+    tenant = (
+        await db.execute(
+            select(Tenant)
+            .where(Tenant.id == event.tenant_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    customer = (
+        await db.execute(
+            select(Customer)
+            .where(
+                Customer.tenant_id == tenant.id,
+                Customer.whatsapp_phone == normalize_phone(event.sender_phone),
             )
-        ).scalar_one()
-        await _send_reply_if_configured(tenant, event.sender_phone, AI_FAILURE_REPLY, wa_client)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    escalation = None
+    if customer is not None:
+        await _get_or_create_conversation(db, tenant_id=tenant.id, customer=customer)
+        escalation = await open_escalation_task(
+            db,
+            tenant_id=tenant.id,
+            customer=customer,
+            customer_message=event.text_body or f"[{event.message_type} message]",
+            bot_reply=f"{reply_text} (automatic: {status})",
+        )
+    customer_name = customer.name if customer is not None else ""
+    phone = event.sender_phone
+    await db.commit()
+
+    await _send_reply_if_configured(tenant, phone, reply_text, wa_client)
+    if escalation is not None and escalation.created:
+        await notify_escalation(
+            db,
+            push_provider,
+            tenant_id=tenant.id,
+            customer_name=customer_name,
+            task_id=escalation.task.id,
+            assigned_user_id=escalation.task.assigned_user_id,
+        )
 
 
 async def _extract_from_event(
@@ -422,6 +565,15 @@ async def _apply_state_transition(
         and conv.state == ConversationState.AWAITING_CONFIRMATION.value
         and conv.draft_payload.get("items")
     ):
+        if extraction.confidence < get_settings().ai_min_confidence:
+            # Never place an order on a message we're unsure was a confirmation.
+            return OrchestrationOutcome(reply_text=CONFIRM_PROMPT, conversation_state=conv.state)
+        if _draft_expired(conv.draft_payload, datetime.now(UTC)):
+            conv.state = ConversationState.IDLE.value
+            conv.draft_payload = {}
+            return OrchestrationOutcome(
+                reply_text=DRAFT_EXPIRED_REPLY, conversation_state=conv.state
+            )
         draft_items = [
             ExtractedLineItem(
                 raw_item_name=i["sku"],
@@ -446,6 +598,13 @@ async def _apply_state_transition(
                 ),
                 conversation_state=conv.state,
                 escalated=True,
+            )
+        if _prices_changed(conv.draft_payload, priced):
+            # The customer agreed to the old total; show the new one and ask again.
+            conv.draft_payload = _draft_payload(priced)
+            return OrchestrationOutcome(
+                reply_text=f"{PRICE_CHANGED_PREFIX}\n{_format_confirmation_summary(priced)}",
+                conversation_state=conv.state,
             )
 
         media_urls = [event.media_object_key] if event.media_object_key else []
@@ -481,7 +640,7 @@ async def _apply_state_transition(
         )
 
     if extraction.intent == CustomerIntent.PLACE_ORDER and extraction.items:
-        if extraction.confidence < 0.5:
+        if extraction.confidence < get_settings().ai_min_confidence:
             return OrchestrationOutcome(
                 reply_text=(
                     extraction.clarification_needed
@@ -509,16 +668,7 @@ async def _apply_state_transition(
                 escalated=True,
             )
 
-        conv.draft_payload = {
-            "items": [
-                {
-                    "sku": p.sku,
-                    "quantity": str(p.quantity),
-                    "unit": p.unit,
-                }
-                for p in priced.priced_items
-            ]
-        }
+        conv.draft_payload = _draft_payload(priced)
         conv.state = ConversationState.AWAITING_CONFIRMATION.value
         return OrchestrationOutcome(
             reply_text=_format_confirmation_summary(priced),
