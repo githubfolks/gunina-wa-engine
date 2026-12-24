@@ -25,6 +25,8 @@ uv run ruff check app tests && uv run pytest -v
 # 2. Windows Sync Agent
 cd ../sync-agent && uv sync
 uv run ruff check agent tests && uv run pytest -v
+# No TallyPrime? Run a fake one on port 9000: see sync-agent/devtools/README.md
+uv run python -m devtools.fake_tally
 
 # 3. Mobile Companion App
 cd ../mobile && npm install && npm run typecheck
