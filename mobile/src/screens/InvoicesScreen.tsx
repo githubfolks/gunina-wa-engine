@@ -72,12 +72,16 @@ export const InvoicesScreen: React.FC = () => {
             <Text style={styles.meta}>
               Date: {item.invoice_date} | Amount: Rs.{item.amount}
             </Text>
-            <Pressable
-              style={[styles.btn, { backgroundColor: primaryColor }]}
-              onPress={() => void openInvoice(item.id)}
-            >
-              <Text style={styles.btnText}>Download PDF</Text>
-            </Pressable>
+            {item.has_pdf ? (
+              <Pressable
+                style={[styles.btn, { backgroundColor: primaryColor }]}
+                onPress={() => void openInvoice(item.id)}
+              >
+                <Text style={styles.btnText}>Download PDF</Text>
+              </Pressable>
+            ) : (
+              <Text style={styles.noPdf}>PDF copy not available yet</Text>
+            )}
           </View>
         )}
       />
@@ -102,4 +106,5 @@ const styles = StyleSheet.create({
   meta: { fontSize: 13, color: "#475569", marginBottom: 12 },
   btn: { borderRadius: 8, paddingVertical: 10, alignItems: "center" },
   btnText: { color: "#FFFFFF", fontWeight: "600", fontSize: 14 },
+  noPdf: { fontSize: 13, color: "#94A3B8", fontStyle: "italic" },
 });

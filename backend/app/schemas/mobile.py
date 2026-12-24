@@ -3,7 +3,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 
 class TenantBrandingResponse(BaseModel):
@@ -27,10 +27,17 @@ class CustomerLedgerRead(BaseModel):
     ledger_balance: Decimal
     last_synced_at: datetime | None
     assigned_sales_rep_id: uuid.UUID | None = None
+    reply_language: str | None = None
+    reply_language_source: str | None = None
 
 
 class AssignSalesRepRequest(BaseModel):
     sales_rep_id: uuid.UUID | None  # None unassigns
+
+
+class SetReplyLanguageRequest(BaseModel):
+    # None goes back to automatic detection.
+    reply_language: Literal["en", "hi"] | None
 
 
 class InvoiceRead(BaseModel):
@@ -42,6 +49,14 @@ class InvoiceRead(BaseModel):
     tally_voucher_no: str
     invoice_date: date
     amount: Decimal
+    pdf_object_key: str | None = Field(default=None, exclude=True)
+    details: dict[str, Any] | None = Field(default=None, exclude=True)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def has_pdf(self) -> bool:
+        """An uploaded PDF, or Tally lines to generate a bill copy from."""
+        return bool(self.pdf_object_key or self.details)
 
 
 class InvoiceDownloadLink(BaseModel):

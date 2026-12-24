@@ -9,6 +9,7 @@ from arq.connections import RedisSettings
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.core.logging import configure_logging
+from app.core.monitoring import init_monitoring
 from app.integrations.ai_providers import (
     AIProviderError,
     GeminiEmbeddingAdapter,
@@ -54,6 +55,7 @@ def retry_delay(attempts: int) -> int:
 async def startup(ctx: dict[str, Any]) -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
+    init_monitoring("worker")
     logger.info("ARQ worker started")
 
 

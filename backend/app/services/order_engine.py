@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, false, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.integrations.ai_providers import EmbeddingProvider
@@ -25,12 +25,13 @@ from app.services.rag_service import resolve_catalog_item
 
 TWO_PLACES = Decimal("0.01")
 
-# Orders that are live but not yet in TallyPrime's ledger, so they must count towards exposure.
-# Fulfilment can run ahead of the Tally write-back (an order may be packed before it syncs).
+# Live orders that may not be in the customer's Tally ledger balance yet. Fulfilment can run
+# ahead of the Tally write-back (an order may be packed before it syncs).
 OPEN_EXPOSURE_STATUSES = frozenset(
     {
         OrderStatus.PENDING_APPROVAL.value,
         OrderStatus.CONFIRMED.value,
+        OrderStatus.SYNCED_TO_TALLY.value,
         OrderStatus.PACKED.value,
         OrderStatus.DISPATCHED.value,
         OrderStatus.DELIVERED.value,
@@ -147,13 +148,36 @@ async def calculate_effective_exposure(
     *,
     tenant_id: uuid.UUID,
     customer: Customer,
+    now: datetime | None = None,
 ) -> Decimal:
-    """Sum Tally ledger balance + un-synced open orders to prevent split-order credit bypass."""
+    """Tally ledger balance + live orders that the balance doesn't include yet.
+
+    Orders reach Tally as *Sales Orders*, which don't touch the ledger; only the invoice
+    does. So an order counts until a synced Tally invoice references it **and** the
+    customer's ledger snapshot was taken after that (the balance then includes it).
+    Orders already in Tally stop counting after the tenant's ``exposure_max_days`` even if
+    no invoice is seen, for clients who invoice without picking the Sales Order.
+    Orders not yet written to Tally always count.
+    """
+    current = now or datetime.now(UTC)
+    max_days = (
+        await db.execute(select(Tenant.exposure_max_days).where(Tenant.id == tenant_id))
+    ).scalar_one()
+    ledger_as_of = customer.last_synced_at
+    in_ledger = (
+        and_(Order.invoiced_at.is_not(None), Order.invoiced_at <= ledger_as_of)
+        if ledger_as_of is not None
+        else false()
+    )
+    counted = or_(
+        Order.erp_sync_status != ErpSyncStatus.SYNCED.value,
+        and_(Order.created_at >= current - timedelta(days=max_days), not_(in_ledger)),
+    )
     open_orders_stmt = select(func.coalesce(func.sum(Order.total_amount), Decimal("0.00"))).where(
         Order.tenant_id == tenant_id,
         Order.customer_id == customer.id,
         Order.status.in_(sorted(OPEN_EXPOSURE_STATUSES)),
-        Order.erp_sync_status != ErpSyncStatus.SYNCED.value,
+        counted,
     )
     open_orders_total = (await db.execute(open_orders_stmt)).scalar_one()
     return _money(Decimal(customer.ledger_balance) + Decimal(open_orders_total))
@@ -440,3 +464,125 @@ async def reject_credit_task(
     await db.refresh(task)
     await db.refresh(order)
     return task, order
+
+
+# Orders staff can still cancel. Delivered goods are handled with a Tally credit note instead.
+CANCELLABLE_STATUSES = frozenset(
+    {
+        OrderStatus.PENDING_APPROVAL.value,
+        OrderStatus.CONFIRMED.value,
+        OrderStatus.SYNCED_TO_TALLY.value,
+        OrderStatus.PACKED.value,
+        OrderStatus.DISPATCHED.value,
+    }
+)
+
+
+async def cancel_order(
+    db: AsyncSession,
+    *,
+    actor: User,
+    order_id: uuid.UUID,
+    reason: str,
+) -> Order:
+    """Cancel an order, close its open tasks and stop (or flag) its Tally write-back.
+
+    An order not yet written to Tally leaves the agent's queue. One already in Tally is
+    flagged ``tally_cancel_required`` so staff cancel the Sales Order there; a write that is
+    in flight when this runs is caught when the agent acknowledges it.
+    """
+    order = (
+        await db.execute(
+            select(Order)
+            .where(Order.id == order_id, Order.tenant_id == actor.tenant_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+    if order.status not in CANCELLABLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Orders in status {order.status} cannot be cancelled",
+        )
+
+    now = datetime.now(UTC)
+    before = {"status": order.status, "erp_sync_status": order.erp_sync_status}
+    order.status = OrderStatus.CANCELLED.value
+    order.cancelled_at = now
+    order.cancelled_by = actor.id
+    order.cancel_reason = reason
+    if order.erp_sync_status == ErpSyncStatus.SYNCED.value:
+        order.tally_cancel_required = True
+    else:
+        order.erp_sync_status = ErpSyncStatus.NOT_READY.value
+
+    open_tasks = (
+        await db.execute(
+            select(Task).where(
+                Task.tenant_id == actor.tenant_id,
+                Task.order_id == order.id,
+                Task.status == TaskStatus.OPEN.value,
+            )
+        )
+    ).scalars().all()
+    for task in open_tasks:
+        task.status = TaskStatus.COMPLETED.value
+        task.acted_by = actor.id
+        task.acted_at = now
+        task.notes = f"Order cancelled: {reason}"
+
+    db.add(
+        AuditLog(
+            tenant_id=actor.tenant_id,
+            actor_type="user",
+            actor_id=str(actor.id),
+            action="order.cancelled",
+            entity_type="order",
+            entity_id=str(order.id),
+            before_state=before,
+            after_state={
+                "status": order.status,
+                "erp_sync_status": order.erp_sync_status,
+                "tally_cancel_required": order.tally_cancel_required,
+                "reason": reason,
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(order)
+    return order
+
+
+async def mark_tally_cancel_done(db: AsyncSession, *, actor: User, order_id: uuid.UUID) -> Order:
+    order = (
+        await db.execute(
+            select(Order)
+            .where(Order.id == order_id, Order.tenant_id == actor.tenant_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+    if not order.tally_cancel_required:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This order has no pending Tally cancellation",
+        )
+    order.tally_cancel_required = False
+    db.add(
+        AuditLog(
+            tenant_id=actor.tenant_id,
+            actor_type="user",
+            actor_id=str(actor.id),
+            action="order.tally_cancel_confirmed",
+            entity_type="order",
+            entity_id=str(order.id),
+            after_state={"tally_voucher_id": order.tally_voucher_id},
+        )
+    )
+    await db.commit()
+    await db.refresh(order)
+    return order

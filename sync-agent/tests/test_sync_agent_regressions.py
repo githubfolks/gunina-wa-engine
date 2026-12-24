@@ -58,6 +58,8 @@ class FakeTally:
         self.up = True
         self.import_response = IMPORT_OK
         self.sales_order_writes = 0
+        self.invoices_xml = EMPTY_DEBTORS  # an empty collection
+        self.debtors_xml = EMPTY_DEBTORS
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         if not self.up:
@@ -66,7 +68,9 @@ class FakeTally:
         if "List of Stock Items" in body:
             return httpx.Response(200, text=_stock_xml(self.stock_count))
         if "Sundry Debtors Ledgers" in body:
-            return httpx.Response(200, text=EMPTY_DEBTORS)
+            return httpx.Response(200, text=self.debtors_xml)
+        if "Gunina Sales Invoices" in body:
+            return httpx.Response(200, text=self.invoices_xml)
         if 'VCHTYPE="Sales Order"' in body:
             self.sales_order_writes += 1
             return httpx.Response(200, text=self.import_response)
@@ -81,6 +85,8 @@ class FakeCloud:
         self.catalog_batch_sizes: list[int] = []
         self.acks: list[dict[str, Any]] = []
         self.ack_status = 200
+        self.pushed: list[str] = []
+        self.invoice_batches: list[list[dict[str, Any]]] = []
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         if not self.up:
@@ -95,7 +101,13 @@ class FakeCloud:
             self.catalog_batch_sizes.append(len(items))
             return httpx.Response(200, json={"processed": len(items), "failed": 0})
         if path.endswith("/sync/inbound/customers"):
+            self.pushed.append("customers")
             return httpx.Response(200, json={"processed": 1, "failed": 0})
+        if path.endswith("/sync/inbound/invoices"):
+            invoices = json.loads(req.content)["invoices"]
+            self.pushed.append("invoices")
+            self.invoice_batches.append(invoices)
+            return httpx.Response(200, json={"processed": len(invoices), "failed": 0})
         if path.endswith("/sync/outbound/orders"):
             return httpx.Response(200, json=self.outbound)
         if path.endswith("/ack"):

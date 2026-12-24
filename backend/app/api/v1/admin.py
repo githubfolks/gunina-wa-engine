@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -122,6 +122,21 @@ async def create_sync_agent(
     )
 
 
+@router.get("/admin/sync-agents", response_model=list[SyncAgentRead])
+async def list_sync_agents(
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[SyncAgentRead]:
+    agents = (
+        await db.execute(
+            select(SyncAgent)
+            .where(SyncAgent.tenant_id == current_admin.tenant_id)
+            .order_by(SyncAgent.is_revoked, SyncAgent.created_at.desc())
+        )
+    ).scalars().all()
+    return [SyncAgentRead.model_validate(a) for a in agents]
+
+
 @router.post("/admin/sync-agents/{agent_id}/revoke", response_model=SyncAgentRead)
 async def revoke_agent(
     agent_id: uuid.UUID,
@@ -224,12 +239,63 @@ async def update_whatsapp_templates(
     return _whatsapp_config_read(tenant)
 
 
+class CreditSettings(BaseModel):
+    """Orders already written to Tally keep counting toward a customer's credit exposure
+    until a Tally invoice against them is synced, or for at most this many days."""
+
+    exposure_max_days: int = Field(..., ge=1, le=365)
+
+
+@router.get("/admin/credit-settings", response_model=CreditSettings)
+async def get_credit_settings(
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> CreditSettings:
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    return CreditSettings(exposure_max_days=tenant.exposure_max_days)
+
+
+@router.put("/admin/credit-settings", response_model=CreditSettings)
+async def update_credit_settings(
+    payload: CreditSettings,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> CreditSettings:
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    before = tenant.exposure_max_days
+    tenant.exposure_max_days = payload.exposure_max_days
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_type="user",
+            actor_id=str(current_admin.id),
+            action="tenant.credit_settings_updated",
+            entity_type="tenant",
+            entity_id=str(tenant.id),
+            before_state={"exposure_max_days": before},
+            after_state=payload.model_dump(),
+        )
+    )
+    await db.commit()
+    return payload
+
+
 class TenantHealthSummary(BaseModel):
     stale_agent_alert_minutes: int
     stale_sync_agents: list[SyncAgentRead]
     webhook_failures_24h: int
     pending_approval_orders: int
     failed_erp_writebacks: int
+    # WhatsApp order updates that could not be sent (failed send, or skipped: no template /
+    # not configured / customer opted out), last 24h. A wrong template name shows up here.
+    customer_updates_failed_24h: int = 0
+    customer_updates_skipped_24h: int = 0
+    last_customer_update_problem: str | None = None
+    tally_cancellations_pending: int = 0
 
 
 @router.get("/admin/health-summary", response_model=TenantHealthSummary)
@@ -271,10 +337,48 @@ async def get_tenant_health_summary(
     )
     failed_erp_writebacks = int((await db.execute(erp_fail_stmt)).scalar_one())
 
+    update_counts = dict(
+        (
+            await db.execute(
+                select(AuditLog.action, func.count(AuditLog.id))
+                .where(
+                    AuditLog.tenant_id == current_admin.tenant_id,
+                    AuditLog.action.in_(
+                        ["customer.order_update_failed", "customer.order_update_skipped"]
+                    ),
+                    AuditLog.created_at >= day_ago,
+                )
+                .group_by(AuditLog.action)
+            )
+        ).all()
+    )
+    last_problem = (
+        await db.execute(
+            select(AuditLog.after_state)
+            .where(
+                AuditLog.tenant_id == current_admin.tenant_id,
+                AuditLog.action.in_(
+                    ["customer.order_update_failed", "customer.order_update_skipped"]
+                ),
+                AuditLog.created_at >= day_ago,
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    tally_cancel_stmt = select(func.count(Order.id)).where(
+        Order.tenant_id == current_admin.tenant_id,
+        Order.tally_cancel_required.is_(True),
+    )
+
     return TenantHealthSummary(
         stale_agent_alert_minutes=settings.stale_agent_alert_minutes,
         stale_sync_agents=[SyncAgentRead.model_validate(a) for a in stale_agents],
         webhook_failures_24h=webhook_failures_24h,
         pending_approval_orders=pending_approval_orders,
         failed_erp_writebacks=failed_erp_writebacks,
+        customer_updates_failed_24h=int(update_counts.get("customer.order_update_failed", 0)),
+        customer_updates_skipped_24h=int(update_counts.get("customer.order_update_skipped", 0)),
+        last_customer_update_problem=(last_problem or {}).get("reason"),
+        tally_cancellations_pending=int((await db.execute(tally_cancel_stmt)).scalar_one()),
     )

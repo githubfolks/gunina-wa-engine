@@ -67,7 +67,8 @@ class StubExtractor:
         self.delay = delay
 
     async def extract_from_text(
-        self, text: str, *, catalog_context: list[str], conversation_state: str
+        self, text: str, *, catalog_context: list[str], conversation_state: str,
+        draft_items: list[str] | None = None,
     ) -> AIExtractionResult:
         if self.delay:
             await asyncio.sleep(self.delay)

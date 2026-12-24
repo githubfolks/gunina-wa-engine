@@ -34,3 +34,7 @@ storage/
 .DS_Store
 .vscode/
 .idea/
+
+# Mobile push credentials (per client, from Firebase / Apple)
+google-services.json
+GoogleService-Info.plist

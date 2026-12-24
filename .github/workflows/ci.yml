@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: gunina
+          POSTGRES_PASSWORD: gunina
+          POSTGRES_DB: gunina_wa_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U gunina -d gunina_wa_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # CI-only throwaway values: never used outside this workflow.
+      DATABASE_URL: postgresql+asyncpg://gunina:gunina@localhost:5432/gunina_wa_test
+      TEST_DATABASE_URL: postgresql+asyncpg://gunina:gunina@localhost:5432/gunina_wa_test
+      ALEMBIC_DATABASE_URL: postgresql+asyncpg://gunina:gunina@localhost:5432/gunina_wa_test
+      JWT_SECRET_KEY: ci-only-jwt-secret-key-not-for-production-use
+      SECRETS_ENCRYPTION_KEY: hGMmHt6QY7-_yVW3SQgcRcyCLeU1jMAIF5L_sGqsdVc=
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run ruff check app tests
+      - run: uv run alembic upgrade head
+      - run: uv run alembic check
+      - run: uv run pytest -q
+
+  sync-agent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sync-agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run pytest -q
+
+  mobile:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
+
+  admin-web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin-web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: admin-web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx vite build

@@ -98,6 +98,8 @@ async def test_offline_queue_prevents_duplicate_tally_vouchers_on_ack_retry(
         body = req.content.decode("utf-8")
         if "List of Stock Items" in body:
             return httpx.Response(200, text=SAMPLE_STOCK_XML)
+        if "Gunina Sales Invoices" in body:
+            return httpx.Response(200, text="<ENVELOPE><COLLECTION></COLLECTION></ENVELOPE>")
         if "Sundry Debtors Ledgers" in body:
             return httpx.Response(200, text=SAMPLE_DEBTORS_XML)
         if 'VCHTYPE="Sales Order"' in body:

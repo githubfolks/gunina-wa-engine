@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 # The Cloud API accepts at most 1000 rows per inbound request; stay well under it.
 INBOUND_CHUNK_SIZE = 500
+# The cloud accepts at most 100 invoices per request (each may carry a PDF).
+INVOICE_CHUNK_SIZE = 100
 
 
 def unknown_outcome_message(order_reference: str) -> str:
@@ -35,6 +37,7 @@ def _chunk(rows: list[Any], size: int = INBOUND_CHUNK_SIZE) -> list[list[Any]]:
 class SyncCycleReport:
     inbound_catalog_synced: int = 0
     inbound_customers_synced: int = 0
+    inbound_invoices_synced: int = 0
     outbound_written: int = 0
     outbound_acked: int = 0
     outbound_failed: int = 0
@@ -49,6 +52,7 @@ async def run_sync_cycle(
     tally: TallyXMLClient,
     cloud: CloudSyncClient,
     queue: OfflineQueueStore,
+    invoice_lookback_days: int = 7,
 ) -> SyncCycleReport:
     """Execute one resilient two-way sync cycle with local SQLite offline queueing."""
     report = SyncCycleReport()
@@ -62,11 +66,16 @@ async def run_sync_cycle(
     # 2. Export local TallyPrime data and stage into offline queue
     #    Each export is independent: one failing must not block the other or the outbound
     #    write-backs below.
+    #    Customers go before invoices so an invoice's customer already exists in the cloud.
+    async def export_invoices() -> list[dict[str, Any]]:
+        return await tally.export_sales_invoices(invoice_lookback_days)
+
     exports = (
-        ("catalog", "items", tally.export_stock_items),
-        ("customers", "customers", tally.export_debtors),
+        ("catalog", "items", tally.export_stock_items, INBOUND_CHUNK_SIZE),
+        ("customers", "customers", tally.export_debtors, INBOUND_CHUNK_SIZE),
+        ("invoices", "invoices", export_invoices, INVOICE_CHUNK_SIZE),
     )
-    for batch_type, key, export in exports:
+    for batch_type, key, export, chunk_size in exports:
         try:
             rows = await export()
         except TallyXMLError as exc:
@@ -74,7 +83,9 @@ async def run_sync_cycle(
             report.inbound_export_errors += 1
             continue
         if rows:
-            queue.replace_inbound_snapshot(batch_type, [{key: chunk} for chunk in _chunk(rows)])
+            queue.replace_inbound_snapshot(
+                batch_type, [{key: chunk} for chunk in _chunk(rows, chunk_size)]
+            )
 
     # 3. Flush queued inbound batches to Cloud
     for batch_id, batch_type, payload in queue.list_inbound_batches():
@@ -85,6 +96,9 @@ async def run_sync_cycle(
             elif batch_type == "customers":
                 await cloud.push_customers(payload["customers"])
                 report.inbound_customers_synced += len(payload["customers"])
+            elif batch_type == "invoices":
+                await cloud.push_invoices(payload["invoices"])
+                report.inbound_invoices_synced += len(payload["invoices"])
             queue.delete_inbound_batch(batch_id)
         except CloudSyncError as exc:
             if exc.is_permanent:
@@ -219,7 +233,12 @@ async def run_forever() -> None:
     )
     while True:
         try:
-            report = await run_sync_cycle(tally=tally, cloud=cloud, queue=queue)
+            report = await run_sync_cycle(
+                tally=tally,
+                cloud=cloud,
+                queue=queue,
+                invoice_lookback_days=settings.invoice_lookback_days,
+            )
             logger.info("Sync cycle completed: %s", report)
         except Exception as exc:  # pragma: no cover
             logger.exception("Unhandled error in sync cycle: %s", exc)

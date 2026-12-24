@@ -14,12 +14,15 @@ from app.integrations.whatsapp_client import MetaWhatsAppClient, WhatsAppAPIErro
 from app.models.order import WebhookEvent
 from app.models.tenant import Tenant
 from app.schemas.whatsapp import NormalizedInboundMessage, WebhookAckResponse
+from app.services.bot_text import t
 from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.queue import JobEnqueuer
 
 logger = logging.getLogger(__name__)
 
 SUPPORTED_MESSAGE_TYPES = {"text", "audio", "image", "document"}
+# A tapped reply button or list row; stored as message_type "interactive".
+REPLY_MESSAGE_TYPES = {"interactive", "button"}
 PROCESS_EVENT_JOB = "process_inbound_whatsapp_event"
 # Statuses meaning "accepted but not finished"; a worker crash or Redis outage can strand these.
 UNFINISHED_EVENT_STATUSES = ("queued", "ready_for_ai")
@@ -42,6 +45,27 @@ async def enqueue_webhook_event(enqueuer: JobEnqueuer, event_id: uuid.UUID) -> b
             extra={"extra_data": {"event_id": str(event_id), "error": str(exc)}},
         )
         return False
+
+
+def _tapped_reply(msg: dict[str, Any]) -> tuple[str, str] | None:
+    """Return ``(reply id, title)`` for a tapped reply button or list row, else None.
+
+    ``interactive`` covers our own reply buttons and list rows; ``button`` is a quick-reply
+    button on a template message (its payload is the id).
+    """
+    if msg.get("type") == "button":
+        btn = msg.get("button") or {}
+        reply_id, title = btn.get("payload"), btn.get("text")
+    else:
+        inter = msg.get("interactive") or {}
+        kind = inter.get("type")
+        if kind not in {"button_reply", "list_reply"}:
+            return None
+        chosen = inter.get(kind) or {}
+        reply_id, title = chosen.get("id"), chosen.get("title")
+    if not isinstance(reply_id, str) or not reply_id:
+        return None
+    return reply_id[:256], str(title or "")
 
 
 def extract_inbound_messages(
@@ -82,7 +106,28 @@ def extract_inbound_messages(
                 sender = msg.get("from")
                 msg_type = msg.get("type")
 
-                if not msg_id or not sender or msg_type not in SUPPORTED_MESSAGE_TYPES:
+                if not msg_id or not sender:
+                    ignored += 1
+                    continue
+
+                if msg_type in REPLY_MESSAGE_TYPES:
+                    reply = _tapped_reply(msg)
+                    if reply is None:
+                        ignored += 1
+                        continue
+                    reply_id, title = reply
+                    messages.append(
+                        NormalizedInboundMessage(
+                            meta_message_id=str(msg_id),
+                            sender_phone=str(sender),
+                            message_type="interactive",
+                            text_body=title,
+                            interactive_reply_id=reply_id,
+                        )
+                    )
+                    continue
+
+                if msg_type not in SUPPORTED_MESSAGE_TYPES:
                     ignored += 1
                     continue
 
@@ -148,6 +193,7 @@ async def ingest_webhook_payload(
                 text_body=msg.text_body,
                 media_id=msg.media_id,
                 media_mime_type=msg.media_mime_type,
+                interactive_reply_id=msg.interactive_reply_id,
                 payload_hash=payload_hash,
                 signature_valid=True,
                 processing_status="queued",
@@ -180,10 +226,7 @@ class MediaDownloadRetry(Exception):
     """A media download failed for a reason worth retrying (network, 429, Meta 5xx)."""
 
 
-MEDIA_FAILURE_REPLY = (
-    "Sorry, we couldn't open the photo or voice note you sent (files must be under 25 MB). "
-    "Please send it again, or type your order as a message. Our team has also been notified."
-)
+MEDIA_FAILURE_REPLY = t("media_failure", "en")  # sent in the customer's language
 
 
 async def fetch_and_store_event_media(

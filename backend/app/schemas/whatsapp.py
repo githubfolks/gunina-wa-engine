@@ -9,6 +9,7 @@ class NormalizedInboundMessage(BaseModel):
     media_id: str | None = None
     media_mime_type: str | None = None
     caption: str | None = None
+    interactive_reply_id: str | None = None
 
 
 class WebhookAckResponse(BaseModel):

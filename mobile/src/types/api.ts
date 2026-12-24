@@ -74,6 +74,8 @@ export interface InvoiceItem {
   tally_voucher_no: string;
   invoice_date: string;
   amount: string;
+  /** False until a PDF copy has been uploaded; the invoice data still syncs without one. */
+  has_pdf: boolean;
 }
 
 export interface InvoiceDownloadLink {

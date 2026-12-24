@@ -1,30 +1,74 @@
+# Production-style stack: Postgres (pgvector), Redis, a one-off migration job, the API,
+# the ARQ worker and the admin console (nginx, which also proxies /api to the API). Secrets come from .env (see .env.example); nothing but the API is published,
+# and only on localhost: put a TLS reverse proxy (Caddy, nginx, a cloud LB) in front of it.
+#
+#   docker compose up -d --build
+#   docker compose logs -f api worker
+
+x-backend: &backend
+  build:
+    context: ./backend
+  image: gunina-wa-backend:latest
+  restart: unless-stopped
+  env_file:
+    - .env
+  environment: &backend-env
+    DATABASE_URL: postgresql+asyncpg://gunina:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/gunina_wa
+    REDIS_URL: redis://redis:6379/0
+    RATE_LIMIT_BACKEND: redis
+    MEDIA_STORAGE_BACKEND: local
+    MEDIA_LOCAL_DIR: /app/storage/media
+    # Only nginx (admin, fixed address below) may set X-Forwarded-For, so rate limits see
+    # real client IPs instead of one shared proxy address, and nobody else can spoof them.
+    TRUSTED_PROXIES: '["10.89.47.11"]'
+  volumes:
+    # Shared so files the worker downloads can be served by the API.
+    - media:/app/storage/media
+
 services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gunina
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: gunina_wa
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gunina -d gunina_wa"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]  # keep queued jobs across restarts
+    volumes:
+      - redisdata:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 20
+
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    volumes: []
+    depends_on:
+      db:
+        condition: service_healthy
 
   api:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      REDIS_URL: redis://redis:6379/0
-      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+asyncpg://vikram@host.docker.internal:5432/gunina_wa_dev}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    <<: *backend
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     healthcheck:
@@ -33,19 +77,56 @@ services:
       timeout: 5s
       retries: 5
 
-  worker:
+  admin:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: ./admin-web
+    image: gunina-admin-web:latest
     restart: unless-stopped
-    command: ["uv", "--no-dev", "run", "arq", "app.workers.arq_worker.WorkerSettings"]
-    env_file:
-      - .env
-    environment:
-      REDIS_URL: redis://redis:6379/0
-      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+asyncpg://vikram@host.docker.internal:5432/gunina_wa_dev}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    networks:
+      default:
+        ipv4_address: 10.89.47.11
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-8080}:8080"
     depends_on:
+      api:
+        condition: service_healthy
+
+  worker:
+    <<: *backend
+    command: ["arq", "app.workers.arq_worker.WorkerSettings"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
+
+  # Optional TLS front door: DOMAIN=admin.example.com docker compose --profile tls up -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    networks:
+      default:
+        ipv4_address: 10.89.47.10  # nginx trusts X-Forwarded-For from this address only
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+    depends_on:
+      - admin
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.89.47.0/24
+
+volumes:
+  caddydata:
+  pgdata:
+  redisdata:
+  media:

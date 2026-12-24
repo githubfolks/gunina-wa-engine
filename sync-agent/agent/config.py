@@ -19,5 +19,7 @@ class AgentSettings(BaseSettings):
     tally_default_godown: str = "Main Location"
 
     sync_interval_seconds: int = 300
+    # Sales invoices dated within this many days are re-sent every cycle.
+    invoice_lookback_days: int = Field(default=7, ge=1, le=90)
     sqlite_db_path: str = "./sync_agent_queue.sqlite3"
     http_timeout_seconds: float = 20.0

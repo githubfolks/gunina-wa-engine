@@ -1,7 +1,7 @@
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from xml.sax.saxutils import escape
@@ -200,6 +200,118 @@ def parse_debtors_xml(xml_text: str) -> list[dict[str, Any]]:
     return customers
 
 
+def build_export_sales_invoices_xml(company_name: str, from_date: date, to_date: date) -> str:
+    """Sales vouchers (any voucher type under Sales) dated within the period, uncancelled.
+
+    Order links come from the inventory lines' order numbers and the voucher's order list,
+    which Tally fills in when the invoice is made against a Sales Order.
+    """
+    company = escape(company_name)
+    return (
+        "<ENVELOPE>"
+        "<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>"
+        "<TYPE>Collection</TYPE><ID>Gunina Sales Invoices</ID></HEADER>"
+        "<BODY><DESC><STATICVARIABLES>"
+        f"<SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>"
+        f"<SVFROMDATE>{from_date:%Y%m%d}</SVFROMDATE>"
+        f"<SVTODATE>{to_date:%Y%m%d}</SVTODATE>"
+        "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+        "</STATICVARIABLES>"
+        "<TDL><TDLMESSAGE>"
+        '<COLLECTION NAME="Gunina Sales Invoices">'
+        "<TYPE>Voucher</TYPE>"
+        "<FETCH>GUID,DATE,VOUCHERNUMBER,VOUCHERTYPENAME,PARTYLEDGERNAME,ISCANCELLED,"
+        "LEDGERENTRIES,ALLLEDGERENTRIES,ALLINVENTORYENTRIES,INVOICEORDERLIST</FETCH>"
+        "<FILTER>GuninaIsSalesInvoice</FILTER>"
+        "</COLLECTION>"
+        '<SYSTEM TYPE="Formulae" NAME="GuninaIsSalesInvoice">'
+        "$$IsSales:$VoucherTypeName AND NOT $IsCancelled"
+        "</SYSTEM>"
+        "</TDLMESSAGE></TDL>"
+        "</DESC></BODY></ENVELOPE>"
+    )
+
+
+def _invoice_amount(voucher: ET.Element, party: str) -> Decimal:
+    """The party ledger line's amount (Tally shows the debit to the customer as negative)."""
+    for tag in ("LEDGERENTRIES.LIST", "ALLLEDGERENTRIES.LIST"):
+        for entry in voucher.findall(tag):
+            is_party = (entry.findtext("ISPARTYLEDGER") or "").strip().lower() == "yes"
+            name = (entry.findtext("LEDGERNAME") or "").strip()
+            if is_party or (party and name == party):
+                return abs(_parse_decimal(entry.findtext("AMOUNT")))
+    return Decimal("0")
+
+
+def _entries(voucher: ET.Element, *tags: str) -> list[ET.Element]:
+    """Entries under the first of ``tags`` the voucher has (Tally may repeat the same lines
+    under both the short and the ALL... tag, so only one is used)."""
+    for tag in tags:
+        found = voucher.findall(tag)
+        if found:
+            return found
+    return []
+
+
+def _invoice_details(voucher: ET.Element, party: str) -> dict[str, list[dict[str, str]]]:
+    """Item lines and the other ledger lines (GST, freight, discount, round-off) of a sales
+    voucher, for the bill copy the cloud sends customers. Charge amounts keep Tally's sign
+    on a sales voucher: positive adds to the bill, negative (e.g. a discount) reduces it."""
+    lines = []
+    for entry in _entries(voucher, "ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST"):
+        name = (entry.findtext("STOCKITEMNAME") or "").strip()
+        if not name:
+            continue
+        lines.append(
+            {
+                "name": name,
+                "quantity": (entry.findtext("BILLEDQTY") or entry.findtext("ACTUALQTY") or "")
+                .strip(),
+                "rate": (entry.findtext("RATE") or "").strip(),
+                "amount": str(abs(_parse_decimal(entry.findtext("AMOUNT")))),
+            }
+        )
+    charges = []
+    for entry in _entries(voucher, "LEDGERENTRIES.LIST", "ALLLEDGERENTRIES.LIST"):
+        name = (entry.findtext("LEDGERNAME") or "").strip()
+        is_party = (entry.findtext("ISPARTYLEDGER") or "").strip().lower() == "yes"
+        amount = _parse_decimal(entry.findtext("AMOUNT"))
+        if not name or is_party or name == party or amount == 0:
+            continue
+        charges.append({"name": name, "amount": str(amount)})
+    return {"lines": lines, "charges": charges}
+
+
+def parse_sales_invoices_xml(xml_text: str) -> list[dict[str, Any]]:
+    root = _parse_xml(xml_text)
+    invoices: list[dict[str, Any]] = []
+    for vch in root.findall(".//VOUCHER"):
+        if (vch.findtext("ISCANCELLED") or "").strip().lower() == "yes":
+            continue
+        number = (vch.findtext("VOUCHERNUMBER") or "").strip()
+        party = (vch.findtext("PARTYLEDGERNAME") or "").strip()
+        when = _parse_tally_date(vch.findtext("DATE"))
+        if not number or not party or when is None:
+            continue
+        refs = {
+            (elem.text or "").strip()
+            for elem in vch.iter()
+            if elem.tag in ("ORDERNO", "BASICPURCHASEORDERNO") and (elem.text or "").strip()
+        }
+        invoices.append(
+            {
+                "tally_voucher_no": number,
+                "tally_voucher_guid": (vch.findtext("GUID") or "").strip() or None,
+                "invoice_date": when.isoformat(),
+                "amount": str(_invoice_amount(vch, party)),
+                "tally_ledger_name": party,
+                "order_references": sorted(refs),
+                **_invoice_details(vch, party),
+            }
+        )
+    return invoices
+
+
 def build_sales_order_xml(
     *,
     company_name: str,
@@ -340,6 +452,18 @@ class TallyXMLClient:
     async def export_debtors(self) -> list[dict[str, Any]]:
         xml_resp = await self._post_xml(build_export_debtors_xml(self.company_name))
         return parse_debtors_xml(xml_resp)
+
+    async def export_sales_invoices(
+        self, lookback_days: int, today: date | None = None
+    ) -> list[dict[str, Any]]:
+        """Sales invoices dated in the last ``lookback_days`` days (re-sent every cycle; the
+        cloud upserts them, so amendments and late order links are picked up)."""
+        end = today or date.today()
+        start = end - timedelta(days=lookback_days)
+        xml_resp = await self._post_xml(
+            build_export_sales_invoices_xml(self.company_name, start, end)
+        )
+        return parse_sales_invoices_xml(xml_resp)
 
     async def create_sales_order(self, order: dict[str, Any]) -> TallyImportResult:
         xml_body = build_sales_order_xml(

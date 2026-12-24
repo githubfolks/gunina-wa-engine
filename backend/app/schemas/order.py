@@ -49,6 +49,15 @@ class OrderRead(BaseModel):
     tally_voucher_id: str | None
     approved_by: uuid.UUID | None
     approved_at: datetime | None
+    created_at: datetime | None = None
+    cancelled_at: datetime | None = None
+    cancel_reason: str | None = None
+    tally_cancel_required: bool = False
+    customer_name: str | None = None
+
+
+class OrderCancelRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=500)
 
 
 class TaskDecisionResponse(BaseModel):
