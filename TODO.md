@@ -77,8 +77,9 @@ The steps below are put in order in [docs/GO_LIVE.md](docs/GO_LIVE.md);
       detection.
 - [x] **Balance and bills on WhatsApp.** "Kitna baaki hai" / the menu's My balance shows the
       Tally outstanding, orders not billed yet and when Tally was last read. "Last bill bhejo"
-      / My bills lists the 5 latest bills (or the one asked for by number) and sends its PDF
-      when one has been uploaded. Most bills have no PDF until the P2 invoice PDF item is done.
+      / My bills lists the 5 latest bills (or the one asked for by number) and sends its PDF:
+      the uploaded one, or else a bill copy generated from the synced lines (see P2 *Invoice
+      PDFs*).
 - [ ] **Check edits with real Gemini output** in the pilot: whether Hinglish edits come back
       as `modify_order` rather than a new list (the prompt asks for it; tests use a stub).
 - [x] **WhatsApp opt-out.** STOP / UNSUBSCRIBE opts out of order updates (START opts back in);
