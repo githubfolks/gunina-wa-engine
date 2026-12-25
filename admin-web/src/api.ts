@@ -172,6 +172,8 @@ export interface CustomerRead {
   reply_language: "en" | "hi" | null;
   /** "auto" (detected), "customer" or "staff" (a choice detection won't override). */
   reply_language_source: "auto" | "customer" | "staff" | null;
+  /** False once the ledger is no longer in Tally; the bot then treats the number as unregistered. */
+  is_active: boolean;
 }
 export interface WhatsAppConfig {
   tenant_slug: string;

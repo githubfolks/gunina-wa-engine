@@ -35,6 +35,21 @@ class InboundCustomerBatchRequest(BaseModel):
     customers: list[InboundCustomerPayload] = Field(..., min_length=1, max_length=1000)
 
 
+# Sent once per sync cycle after a complete export: everything Tally has now. Active rows
+# that aren't listed are deactivated (with a guard against an incomplete list).
+MAX_COMPLETE_LIST = 100_000
+
+
+class InboundCatalogCompleteRequest(BaseModel):
+    skus: list[str] = Field(..., min_length=1, max_length=MAX_COMPLETE_LIST)
+
+
+class InboundCustomersCompleteRequest(BaseModel):
+    # Ledgers are matched by GUID; customers saved without one are matched by phone.
+    tally_ledger_guids: list[str] = Field(default_factory=list, max_length=MAX_COMPLETE_LIST)
+    whatsapp_phones: list[str] = Field(..., min_length=1, max_length=MAX_COMPLETE_LIST)
+
+
 class InboundInvoiceLine(BaseModel):
     """An item line as Tally shows it (quantity and rate are Tally's text, e.g. "2 TIN",
     "600.00/TIN")."""

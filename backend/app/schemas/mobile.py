@@ -29,6 +29,8 @@ class CustomerLedgerRead(BaseModel):
     assigned_sales_rep_id: uuid.UUID | None = None
     reply_language: str | None = None
     reply_language_source: str | None = None
+    # False when the ledger is no longer in Tally.
+    is_active: bool = True
 
 
 class AssignSalesRepRequest(BaseModel):

@@ -34,6 +34,12 @@ class Customer(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
         nullable=True,
     )
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # False once the ledger is no longer in Tally's Sundry Debtors list (deleted, moved, or its
+    # mobile removed); set again when it comes back. The bot treats inactive customers as
+    # unregistered.
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
     # Customer replied STOP: no proactive WhatsApp messages (order updates, templates).
     wa_opted_out_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

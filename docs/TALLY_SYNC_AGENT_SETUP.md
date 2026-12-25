@@ -228,8 +228,15 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
 - **Partial or cancelled invoices:** one invoice against an order takes the whole order out of
   the count, even if it covers only part of it. Cancelling an invoice in Tally after it synced
   does not put the order back.
-- **Items or customers deleted in Tally** stay active (and orderable) in Gunina. Tell the Gunina
-  team so they can remove them.
+- **Items or customers deleted in Tally** are deactivated in Gunina at the next sync cycle:
+  items can no longer be ordered, and the bot treats the customer's number as unregistered
+  (the console marks them *Not in Tally*). A customer is also deactivated when the ledger
+  moves out of Sundry Debtors or its mobile number is removed. Restoring them in Tally brings
+  them back. If one cycle would remove more than half of the active items or customers (and
+  more than 10), nothing is changed and the sync log shows why: that usually means the wrong
+  company is open in Tally.
+- **A new ledger with the mobile of a deleted one** is not synced while the old customer
+  holds the number; the sync log names both ledgers. Tell the Gunina team.
 - **TallyPrime Cloud Access** (and possibly TallyPrime on AWS) can't be connected yet, because
   the agent can't be installed next to Tally there. A remote connection to Tally (a tunnel with
   an authenticating gateway in front of it) is planned only if a client needs it. Tally on a

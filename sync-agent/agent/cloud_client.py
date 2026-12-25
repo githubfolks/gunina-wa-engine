@@ -72,6 +72,25 @@ class CloudSyncClient:
             "POST", "/sync/inbound/customers", json_body={"customers": customers}
         )
 
+    async def complete_catalog(self, skus: list[str]) -> dict[str, Any]:
+        """Every SKU in Tally now; the cloud deactivates items that aren't listed."""
+        return await self._request(
+            "POST", "/sync/inbound/catalog/complete", json_body={"skus": skus}
+        )
+
+    async def complete_customers(
+        self, tally_ledger_guids: list[str], whatsapp_phones: list[str]
+    ) -> dict[str, Any]:
+        """Every debtor ledger in Tally now; the cloud deactivates customers not listed."""
+        return await self._request(
+            "POST",
+            "/sync/inbound/customers/complete",
+            json_body={
+                "tally_ledger_guids": tally_ledger_guids,
+                "whatsapp_phones": whatsapp_phones,
+            },
+        )
+
     async def push_invoices(self, invoices: list[dict[str, Any]]) -> dict[str, Any]:
         return await self._request(
             "POST", "/sync/inbound/invoices", json_body={"invoices": invoices}
