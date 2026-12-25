@@ -105,8 +105,9 @@ The steps below are put in order in [docs/GO_LIVE.md](docs/GO_LIVE.md);
 - [x] **Deleted items and customers in Tally** are deactivated at the next sync (and come
       back if restored); the bot treats an inactive customer as unregistered. A list that would
       remove more than half of them changes nothing (wrong company open).
-- [ ] **A new ledger reusing a deleted ledger's mobile** isn't synced while the old,
-      inactive customer holds the number (the sync log names both). Let staff release it.
+- [x] **A new ledger reusing a deleted ledger's mobile** takes the number once the old
+      customer is inactive (one cycle later); the old customer keeps its history without a
+      number. A clash within one sync (a mobile moved between ledgers) is retried at the end.
 - [x] **Partial and cancelled invoices.** An order counts toward credit exposure for what is
       still unbilled (per item, by quantity); an invoice cancelled or deleted in Tally within
       the agent's look-back window is marked cancelled and its order counts again.

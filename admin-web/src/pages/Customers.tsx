@@ -24,7 +24,7 @@ export function CustomersPage() {
     return customers.filter(
       (c: CustomerRead) =>
         c.name.toLowerCase().includes(q) ||
-        c.whatsapp_phone.includes(q) ||
+        (c.whatsapp_phone ?? "").includes(q) ||
         (c.tally_ledger_name ?? "").toLowerCase().includes(q),
     );
   }, [customers, query]);
@@ -88,7 +88,18 @@ export function CustomersPage() {
                         synced {timeAgo(c.last_synced_at)}
                       </div>
                     </td>
-                    <td className="mono">+{c.whatsapp_phone}</td>
+                    <td className="mono">
+                      {c.whatsapp_phone ? (
+                        `+${c.whatsapp_phone}`
+                      ) : (
+                        <span
+                          className="cell-sub"
+                          title="This ledger was deleted in Tally and a new ledger now uses its mobile number. Its orders and bills stay here."
+                        >
+                          Moved to new ledger
+                        </span>
+                      )}
+                    </td>
                     <td className="num">{formatMoney(c.ledger_balance)}</td>
                     <td className="num">{formatMoney(c.credit_limit)}</td>
                     <td>

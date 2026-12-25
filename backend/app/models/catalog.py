@@ -18,7 +18,9 @@ class Customer(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
         UniqueConstraint("tenant_id", "whatsapp_phone", name="uq_customers_tenant_wa_phone"),
     )
 
-    whatsapp_phone: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # Null once the ledger was deleted in Tally and a new ledger took over its mobile number
+    # (the release is in the audit log).
+    whatsapp_phone: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     tally_ledger_guid: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     tally_ledger_name: Mapped[str | None] = mapped_column(String(255), nullable=True)

@@ -242,8 +242,11 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
   them back. If one cycle would remove more than half of the active items or customers (and
   more than 10), nothing is changed and the sync log shows why: that usually means the wrong
   company is open in Tally.
-- **A new ledger with the mobile of a deleted one** is not synced while the old customer
-  holds the number; the sync log names both ledgers. Tell the Gunina team.
+- **A new ledger with the mobile of a deleted one** takes the number one cycle after the old
+  ledger is deactivated (the first cycle logs a clash naming both ledgers). The old customer
+  keeps its orders and bills without a number (the console shows *Moved to new ledger*), and
+  the audit log records the move. Two ledgers that are both in Tally never share a number:
+  the second is skipped and the sync log names both; fix the mobile in Tally.
 - **TallyPrime Cloud Access** (and possibly TallyPrime on AWS) can't be connected yet, because
   the agent can't be installed next to Tally there. A remote connection to Tally (a tunnel with
   an authenticating gateway in front of it) is planned only if a client needs it. Tally on a

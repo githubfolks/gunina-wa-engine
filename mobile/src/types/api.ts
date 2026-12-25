@@ -59,7 +59,7 @@ export interface TaskItem {
 
 export interface CustomerLedger {
   id: string;
-  whatsapp_phone: string;
+  whatsapp_phone: string | null;
   name: string;
   tally_ledger_name: string | null;
   credit_limit: string;

@@ -95,7 +95,8 @@ Per client (see [TALLY_SYNC_AGENT_SETUP.md](TALLY_SYNC_AGENT_SETUP.md)):
 - [ ] **[verify]** Sales Order import on the client's TallyPrime release (GST, godown, units).
 - [ ] **[verify]** Bill copies against Tally's printout for a few real bills (one with a
       discount, one with freight): item lines, charges and total.
-- [ ] **[build]** Items and customers deleted in Tally are not deactivated in Gunina.
+- [x] **[build]** Items and customers deleted in Tally are deactivated in Gunina; a new
+      ledger can take a deleted ledger's mobile number.
 
 ## 7. Infrastructure services
 

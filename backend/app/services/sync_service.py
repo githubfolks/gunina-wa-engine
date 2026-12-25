@@ -3,6 +3,7 @@ import binascii
 import hashlib
 import re
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 from fastapi import HTTPException, status
@@ -118,6 +119,97 @@ async def sync_inbound_catalog(
     return InboundSyncSummary(processed=processed, failed=0)
 
 
+@dataclass(frozen=True)
+class _CustomerRowError:
+    message: str
+    retry: bool = False  # a mobile clash that later rows of the batch may resolve
+
+
+async def _upsert_customer(
+    db: AsyncSession, *, agent: SyncAgent, cust: InboundCustomerPayload, now: datetime
+) -> _CustomerRowError | None:
+    name = cust.name.strip()
+    phone = normalize_phone(cust.whatsapp_phone)
+    if len(phone) < 8:
+        return _CustomerRowError(f"Invalid phone for customer {name}")
+    guid = (cust.tally_ledger_guid or "").strip() or None
+    ledger_name = cust.tally_ledger_name or name
+
+    # A Tally ledger is identified by its GUID, so a changed mobile number updates the
+    # same customer. Falls back to the phone for ledgers without a GUID.
+    by_guid = None
+    if guid:
+        by_guid = (
+            await db.execute(
+                select(Customer)
+                .where(
+                    Customer.tenant_id == agent.tenant_id,
+                    Customer.tally_ledger_guid == guid,
+                )
+                .order_by(Customer.last_synced_at.desc().nulls_last())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    by_phone = (
+        await db.execute(
+            select(Customer).where(
+                Customer.tenant_id == agent.tenant_id, Customer.whatsapp_phone == phone
+            )
+        )
+    ).scalar_one_or_none()
+
+    clash = False
+    if by_guid is not None and by_phone is not None and by_phone.id != by_guid.id:
+        clash = True  # phone held by a different customer
+    elif by_guid is None and by_phone is not None:
+        other_guid = by_phone.tally_ledger_guid
+        clash = bool(guid and other_guid and other_guid != guid)  # another ledger's mobile
+    if clash and by_phone is not None:
+        if by_phone.is_active:
+            # Never merge two ledgers: their balances and limits would overwrite each other.
+            return _CustomerRowError(
+                f"Mobile {phone} of ledger '{ledger_name}' is already used by ledger "
+                f"'{by_phone.tally_ledger_name or by_phone.name}'",
+                retry=True,
+            )
+        # The holder's ledger was deleted in Tally: the mobile now belongs to this ledger.
+        await _release_phone(db, agent=agent, holder=by_phone, to_ledger=ledger_name)
+        by_phone = None
+
+    customer = by_guid or by_phone
+    if customer is None:
+        customer = Customer(id=uuid.uuid4(), tenant_id=agent.tenant_id)
+        db.add(customer)
+    customer.whatsapp_phone = phone
+    customer.name = name
+    customer.tally_ledger_guid = guid or customer.tally_ledger_guid
+    customer.tally_ledger_name = ledger_name
+    customer.credit_limit = cust.credit_limit
+    customer.ledger_balance = cust.ledger_balance
+    customer.last_synced_at = now
+    customer.is_active = True  # back in Tally after being removed
+    await db.flush()  # later rows in this batch must see this one
+    return None
+
+
+async def _release_phone(
+    db: AsyncSession, *, agent: SyncAgent, holder: Customer, to_ledger: str
+) -> None:
+    """Take the mobile from an inactive customer (its ledger was deleted in Tally) so a new
+    ledger can use it. The old customer keeps its orders and bills, without a number."""
+    phone = holder.whatsapp_phone
+    holder.whatsapp_phone = None
+    db.add(AuditLog(
+        tenant_id=agent.tenant_id, actor_type="sync_agent", actor_id=str(agent.id),
+        action="customers.mobile_released", entity_type="customer", entity_id=str(holder.id),
+        before_state={"whatsapp_phone": phone,
+                      "ledger": holder.tally_ledger_name or holder.name},
+        after_state={"whatsapp_phone": None, "taken_by_ledger": to_ledger,
+                     "reason": "ledger no longer in Tally"},
+    ))
+    await db.flush()  # free the number before the new ledger takes it (unique per tenant)
+
+
 async def sync_inbound_customers(
     db: AsyncSession,
     *,
@@ -130,69 +222,25 @@ async def sync_inbound_customers(
     failed = 0
     errors: list[str] = []
 
+    deferred: list[InboundCustomerPayload] = []
     for cust in customers:
-        name = cust.name.strip()
-        phone = normalize_phone(cust.whatsapp_phone)
-        if len(phone) < 8:
+        outcome = await _upsert_customer(db, agent=agent, cust=cust, now=now)
+        if outcome is None:
+            processed += 1
+        elif outcome.retry:
+            deferred.append(cust)
+        else:
             failed += 1
-            errors.append(f"Invalid phone for customer {name}")
-            continue
-        guid = (cust.tally_ledger_guid or "").strip() or None
-        ledger_name = cust.tally_ledger_name or name
-
-        # A Tally ledger is identified by its GUID, so a changed mobile number updates the
-        # same customer. Falls back to the phone for ledgers without a GUID.
-        by_guid = None
-        if guid:
-            by_guid = (
-                await db.execute(
-                    select(Customer)
-                    .where(
-                        Customer.tenant_id == agent.tenant_id,
-                        Customer.tally_ledger_guid == guid,
-                    )
-                    .order_by(Customer.last_synced_at.desc().nulls_last())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-        by_phone = (
-            await db.execute(
-                select(Customer).where(
-                    Customer.tenant_id == agent.tenant_id, Customer.whatsapp_phone == phone
-                )
-            )
-        ).scalar_one_or_none()
-
-        owner = by_phone
-        if by_guid is not None and by_phone is not None and by_phone.id != by_guid.id:
-            owner = None  # phone held by a different customer
-        elif by_guid is None and by_phone is not None:
-            other_guid = by_phone.tally_ledger_guid
-            if guid and other_guid and other_guid != guid:
-                owner = None  # another ledger already uses this mobile
-        if by_phone is not None and owner is None:
-            # Never merge two ledgers: their balances and limits would overwrite each other.
+            errors.append(outcome.message)
+    # A mobile moved from one ledger to another in Tally: the ledger giving it up may come
+    # later in the list, so a clash is tried again once the rest are saved.
+    for cust in deferred:
+        outcome = await _upsert_customer(db, agent=agent, cust=cust, now=now)
+        if outcome is None:
+            processed += 1
+        else:
             failed += 1
-            errors.append(
-                f"Mobile {phone} of ledger '{ledger_name}' is already used by ledger "
-                f"'{by_phone.tally_ledger_name or by_phone.name}'"
-            )
-            continue
-
-        customer = by_guid or by_phone
-        if customer is None:
-            customer = Customer(id=uuid.uuid4(), tenant_id=agent.tenant_id)
-            db.add(customer)
-        customer.whatsapp_phone = phone
-        customer.name = name
-        customer.tally_ledger_guid = guid or customer.tally_ledger_guid
-        customer.tally_ledger_name = ledger_name
-        customer.credit_limit = cust.credit_limit
-        customer.ledger_balance = cust.ledger_balance
-        customer.last_synced_at = now
-        customer.is_active = True  # back in Tally after being removed
-        await db.flush()  # later rows in this batch must see this one
-        processed += 1
+            errors.append(outcome.message)
 
     agent.last_inbound_sync_at = now
     db.add(

@@ -20,4 +20,8 @@ async def dealer_customer_ids(db: AsyncSession, dealer: User) -> list[uuid.UUID]
     customers = (
         await db.execute(select(Customer).where(Customer.tenant_id == dealer.tenant_id))
     ).scalars().all()
-    return [c.id for c in customers if normalize_phone(c.whatsapp_phone) == dealer_phone]
+    return [
+        c.id
+        for c in customers
+        if c.whatsapp_phone and normalize_phone(c.whatsapp_phone) == dealer_phone
+    ]
