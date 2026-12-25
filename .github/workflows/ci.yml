@@ -39,7 +39,7 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen
-      - run: uv run ruff check app tests
+      - run: uv run ruff check app tests devtools
       - run: uv run alembic upgrade head
       - run: uv run alembic check
       - run: uv run pytest -q

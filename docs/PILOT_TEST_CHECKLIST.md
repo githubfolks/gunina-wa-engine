@@ -5,7 +5,8 @@ check says what to do and what should happen. Tick it, or write what happened in
 Notes column.
 
 Most sections can run first against the fake Tally (see
-[sync-agent/devtools/README.md](../sync-agent/devtools/README.md)). Checks marked **[real Tally]**
+[sync-agent/devtools/README.md](../sync-agent/devtools/README.md)) and the WhatsApp simulator
+(see [backend/devtools/README.md](../backend/devtools/README.md)). Checks marked **[real Tally]**
 or **[real WhatsApp]** need the live service and only pass once run against it.
 
 ## 0. Before you start

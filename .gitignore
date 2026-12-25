@@ -42,3 +42,4 @@ GoogleService-Info.plist
 # Sync agent dev tools (fake Tally state, captures of real Tally data)
 fake_tally_state.json
 sync-agent/captured/
+wa_sim_media/

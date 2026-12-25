@@ -44,7 +44,8 @@ Tally accepts the agent's requests: for that, see [Capture real Tally output](#c
    ```
    and run it: `uv run python -m agent.runner`. The catalog and customers appear in the admin
    console after the first cycle.
-5. Place and confirm an order over WhatsApp. On the next cycle
+5. Place and confirm an order over WhatsApp, or with the WhatsApp simulator
+   ([backend/devtools/README.md](../../backend/devtools/README.md)). On the next cycle
    the fake Tally logs `Sales Order ORD-… created`.
 6. Invoice it, as the dealer would in Tally:
    ```bash
