@@ -89,7 +89,7 @@ def build_export_stock_items_xml(company_name: str) -> str:
         "<TDL><TDLMESSAGE>"
         '<COLLECTION NAME="List of Stock Items">'
         "<TYPE>Stock Item</TYPE>"
-        "<FETCH>GUID,NAME,BASEUNITS,CLOSINGBALANCE,STANDARDPRICELIST,PARTNO</FETCH>"
+        "<FETCH>GUID,NAME,BASEUNITS,CLOSINGBALANCE,STANDARDPRICELIST,PARTNO,GSTDETAILS,HSNDETAILS</FETCH>"
         "</COLLECTION></TDLMESSAGE></TDL>"
         "</DESC></BODY></ENVELOPE>"
     )
@@ -108,7 +108,8 @@ def build_export_debtors_xml(company_name: str) -> str:
         "<TDL><TDLMESSAGE>"
         '<COLLECTION NAME="Sundry Debtors Ledgers">'
         "<TYPE>Ledger</TYPE><CHILDOF>Sundry Debtors</CHILDOF>"
-        "<FETCH>GUID,NAME,LEDGERMOBILE,LEDGERPHONE,CREDITLIMIT,CLOSINGBALANCE</FETCH>"
+        "<FETCH>GUID,NAME,LEDGERMOBILE,LEDGERPHONE,CREDITLIMIT,CLOSINGBALANCE,"
+        "PARTYGSTIN,LEDGSTREGDETAILS,ADDRESS,LEDMAILINGDETAILS,LEDSTATENAME,PINCODE</FETCH>"
         "</COLLECTION></TDLMESSAGE></TDL>"
         "</DESC></BODY></ENVELOPE>"
     )
@@ -145,6 +146,64 @@ def standard_selling_rate(stock_item: ET.Element, today: date | None = None) -> 
     return best_rate
 
 
+def _dated_entry(
+    elem: ET.Element, list_tags: tuple[str, ...], today: date | None = None
+) -> ET.Element | None:
+    """The entry of a dated Tally list (GST or mailing details) in force today: the latest
+    APPLICABLEFROM on or before today; undated entries count as the oldest."""
+    on = today or date.today()
+    best: ET.Element | None = None
+    best_date = date.min
+    for tag in list_tags:
+        for entry in elem.findall(tag):
+            applies_from = _parse_tally_date(entry.findtext("APPLICABLEFROM")) or date.min
+            if applies_from > on:
+                continue
+            if best is None or applies_from >= best_date:
+                best, best_date = entry, applies_from
+    return best
+
+
+def _first_text(elem: ET.Element | None, *tags: str) -> str:
+    if elem is None:
+        return ""
+    for tag in tags:
+        for found in elem.iter(tag):
+            if (found.text or "").strip():
+                return found.text.strip()
+    return ""
+
+
+def stock_item_hsn(stock_item: ET.Element, today: date | None = None) -> str | None:
+    """HSN code from the stock item's GST details (TallyPrime keeps a dated list:
+    GSTDETAILS.LIST in older releases, HSNDETAILS.LIST from TallyPrime 3)."""
+    entry = _dated_entry(stock_item, ("HSNDETAILS.LIST", "GSTDETAILS.LIST"), today)
+    return _first_text(entry, "HSNCODE", "HSN") or stock_item.findtext("HSNCODE") or None
+
+
+def ledger_gstin(ledger: ET.Element, today: date | None = None) -> str | None:
+    entry = _dated_entry(ledger, ("LEDGSTREGDETAILS.LIST",), today)
+    return _first_text(entry, "GSTIN") or (ledger.findtext("PARTYGSTIN") or "").strip() or None
+
+
+def ledger_address(ledger: ET.Element, today: date | None = None) -> str | None:
+    """Mailing address lines, state and PIN code (LEDMAILINGDETAILS.LIST from TallyPrime 3,
+    otherwise the ledger's own ADDRESS.LIST)."""
+    source = _dated_entry(ledger, ("LEDMAILINGDETAILS.LIST",), today) or ledger
+    lines = [
+        (a.text or "").strip()
+        for block in source.findall("ADDRESS.LIST")
+        for a in block.findall("ADDRESS")
+        if (a.text or "").strip()
+    ]
+    state = _first_text(source, "STATE") or (ledger.findtext("LEDSTATENAME") or "").strip()
+    pin = (source.findtext("PINCODE") or ledger.findtext("PINCODE") or "").strip()
+    tail = " ".join(p for p in (state, pin) if p)
+    if tail:
+        lines.append(tail)
+    return "\n".join(lines)[:1000] or None
+
+
 def parse_stock_items_xml(xml_text: str, today: date | None = None) -> list[dict[str, Any]]:
     root = _parse_xml(xml_text)
     items: list[dict[str, Any]] = []
@@ -157,6 +216,7 @@ def parse_stock_items_xml(xml_text: str, today: date | None = None) -> list[dict
         unit = (elem.findtext("BASEUNITS") or "PCS").strip()
         stock_qty = _parse_decimal(elem.findtext("CLOSINGBALANCE"))
         base_price = standard_selling_rate(elem, today)
+        hsn = stock_item_hsn(elem, today)
         items.append(
             {
                 "sku": sku,
@@ -166,6 +226,7 @@ def parse_stock_items_xml(xml_text: str, today: date | None = None) -> list[dict
                 "base_price": str(base_price),
                 "stock_qty": str(stock_qty),
                 "is_active": True,
+                **({"hsn_code": hsn} if hsn else {}),
             }
         )
     return items
@@ -195,6 +256,8 @@ def parse_debtors_xml(xml_text: str) -> list[dict[str, Any]]:
                 "tally_ledger_name": name,
                 "credit_limit": str(credit_limit),
                 "ledger_balance": str(ledger_balance),
+                "gstin": ledger_gstin(elem),
+                "address": ledger_address(elem),
             }
         )
     return customers
@@ -220,7 +283,7 @@ def build_export_sales_invoices_xml(company_name: str, from_date: date, to_date:
         "<TDL><TDLMESSAGE>"
         '<COLLECTION NAME="Gunina Sales Invoices">'
         "<TYPE>Voucher</TYPE>"
-        "<FETCH>GUID,DATE,VOUCHERNUMBER,VOUCHERTYPENAME,PARTYLEDGERNAME,ISCANCELLED,"
+        "<FETCH>GUID,DATE,VOUCHERNUMBER,VOUCHERTYPENAME,PARTYLEDGERNAME,PARTYGSTIN,ISCANCELLED,"
         "LEDGERENTRIES,ALLLEDGERENTRIES,ALLINVENTORYENTRIES,INVOICEORDERLIST</FETCH>"
         "<FILTER>GuninaIsSalesInvoice</FILTER>"
         "</COLLECTION>"
@@ -280,6 +343,7 @@ def _invoice_details(voucher: ET.Element, party: str) -> dict[str, list[dict[str
                 .strip(),
                 "rate": (entry.findtext("RATE") or "").strip(),
                 "amount": str(abs(_parse_decimal(entry.findtext("AMOUNT")))),
+                "hsn": _first_text(entry, "GSTHSNNAME", "HSNCODE") or None,
             }
         )
     charges = []
@@ -317,6 +381,7 @@ def parse_sales_invoices_xml(xml_text: str) -> list[dict[str, Any]]:
                 "amount": str(_invoice_amount(vch, party)),
                 "tally_ledger_name": party,
                 "order_references": sorted(refs),
+                "party_gstin": (vch.findtext("PARTYGSTIN") or "").strip() or None,
                 **_invoice_details(vch, party),
             }
         )
@@ -422,8 +487,10 @@ class TallyXMLClient:
         default_godown: str = "Main Location",
         timeout_seconds: float = 20.0,
         http_client: httpx.AsyncClient | None = None,
+        gateway_token: str | None = None,
     ) -> None:
         self.tally_url = tally_url
+        self.gateway_token = gateway_token
         self.company_name = company_name
         self.default_godown = default_godown
         self.timeout_seconds = timeout_seconds
@@ -431,6 +498,8 @@ class TallyXMLClient:
 
     async def _post_xml(self, xml_body: str) -> str:
         headers = {"Content-Type": "application/xml"}
+        if self.gateway_token:  # Tally behind the Gunina Tally gateway
+            headers["Authorization"] = f"Bearer {self.gateway_token}"
         try:
             if self._external_client is not None:
                 resp = await self._external_client.post(

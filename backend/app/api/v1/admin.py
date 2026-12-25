@@ -1,15 +1,17 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Page, get_current_admin, get_current_approver, get_page
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.gst import normalize_gstin
 from app.core.security import encrypt_secret
+from app.integrations.whatsapp_client import MetaWhatsAppClient, get_whatsapp_client
 from app.models.audit import AuditLog
 from app.models.order import ErpSyncStatus, Order, OrderStatus, WebhookEvent
 from app.models.tenant import SyncAgent, Tenant, User
@@ -29,6 +31,7 @@ from app.schemas.whatsapp import (
     TenantWhatsAppConfigUpdate,
     TenantWhatsAppTemplatesUpdate,
 )
+from app.services import bot_text, registration_service
 from app.services.auth_service import (
     create_tenant_user,
     provision_sync_agent,
@@ -208,6 +211,8 @@ def _whatsapp_config_read(tenant: Tenant) -> TenantWhatsAppConfigRead:
         has_verify_token=bool(tenant.wa_verify_token_enc),
         order_update_template=tenant.wa_order_update_template,
         template_language=tenant.wa_template_language,
+        hinglish_template=tenant.wa_order_update_template_hi,
+        hinglish_template_language=tenant.wa_template_language_hi,
     )
 
 
@@ -223,6 +228,9 @@ async def update_whatsapp_templates(
     ).scalar_one()
     tenant.wa_order_update_template = payload.order_update_template
     tenant.wa_template_language = payload.template_language
+    if "hinglish_template" in payload.model_fields_set:
+        tenant.wa_order_update_template_hi = payload.hinglish_template
+        tenant.wa_template_language_hi = payload.hinglish_template_language
     db.add(
         AuditLog(
             tenant_id=tenant.id,
@@ -382,3 +390,182 @@ async def get_tenant_health_summary(
         last_customer_update_problem=(last_problem or {}).get("reason"),
         tally_cancellations_pending=int((await db.execute(tally_cancel_stmt)).scalar_one()),
     )
+
+
+class BusinessProfile(BaseModel):
+    """The distributor's details printed on bill copies (Tally's XML export doesn't carry
+    the company's own address or GSTIN)."""
+
+    business_address: str | None = Field(default=None, max_length=500)
+    business_gstin: str | None = Field(default=None, max_length=20)
+
+
+@router.get("/admin/business-profile", response_model=BusinessProfile)
+async def get_business_profile(
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> BusinessProfile:
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    return BusinessProfile(
+        business_address=tenant.business_address, business_gstin=tenant.business_gstin
+    )
+
+
+@router.put("/admin/business-profile", response_model=BusinessProfile)
+async def update_business_profile(
+    payload: BusinessProfile,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> BusinessProfile:
+    gstin = None
+    if payload.business_gstin and payload.business_gstin.strip():
+        gstin = normalize_gstin(payload.business_gstin)
+        if gstin is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="GSTIN must be 15 characters, e.g. 08ABCDE1234F1Z5",
+            )
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    before = {"business_address": tenant.business_address,
+              "business_gstin": tenant.business_gstin}
+    tenant.business_address = (payload.business_address or "").strip() or None
+    tenant.business_gstin = gstin
+    after = {"business_address": tenant.business_address, "business_gstin": gstin}
+    db.add(AuditLog(
+        tenant_id=tenant.id, actor_type="user", actor_id=str(current_admin.id),
+        action="tenant.business_profile_updated", entity_type="tenant",
+        entity_id=str(tenant.id), before_state=before, after_state=after,
+    ))
+    await db.commit()
+    return BusinessProfile(**after)
+
+
+class BotReplyRead(BaseModel):
+    key: str
+    placeholders: list[str]
+    max_length: int
+    default: dict[str, str]
+    custom: dict[str, str]  # only the languages the tenant changed
+
+
+class BotReplyUpdate(BaseModel):
+    """The tenant's text per language; null (or omitted) goes back to the default."""
+
+    en: str | None = Field(default=None, max_length=4096)
+    hi: str | None = Field(default=None, max_length=4096)
+
+
+def _bot_reply_read(key: str, overrides: dict[str, dict[str, str]]) -> BotReplyRead:
+    return BotReplyRead(
+        key=key,
+        placeholders=sorted(bot_text.placeholders(bot_text.TEXT[key]["en"])),
+        max_length=bot_text.max_length(key),
+        default=dict(bot_text.TEXT[key]),
+        custom=dict(overrides.get(key, {})),
+    )
+
+
+@router.get("/admin/bot-replies", response_model=list[BotReplyRead])
+async def list_bot_replies(
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[BotReplyRead]:
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    return [_bot_reply_read(key, tenant.bot_text_overrides or {}) for key in bot_text.TEXT]
+
+
+@router.put("/admin/bot-replies/{key}", response_model=BotReplyRead)
+async def update_bot_reply(
+    key: str,
+    payload: BotReplyUpdate,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> BotReplyRead:
+    if key not in bot_text.TEXT:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown bot reply")
+    custom: dict[str, str] = {}
+    for lang in bot_text.LANGUAGES:
+        text = getattr(payload, lang)
+        if text is None or text == bot_text.TEXT[key][lang]:
+            continue  # the default: nothing to store
+        problem = bot_text.check_custom_text(key, text)
+        if problem:
+            label = "English" if lang == "en" else "Hinglish"
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{label}: {problem}"
+            )
+        custom[lang] = text
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == current_admin.tenant_id))
+    ).scalar_one()
+    overrides = dict(tenant.bot_text_overrides or {})
+    before = overrides.get(key)
+    if custom:
+        overrides[key] = custom
+    else:
+        overrides.pop(key, None)
+    tenant.bot_text_overrides = overrides  # a new dict, so the JSONB change is saved
+    db.add(AuditLog(
+        tenant_id=tenant.id, actor_type="user", actor_id=str(current_admin.id),
+        action="tenant.bot_reply_updated", entity_type="tenant", entity_id=str(tenant.id),
+        before_state={"key": key, "custom": before}, after_state={"key": key, "custom": custom},
+    ))
+    await db.commit()
+    return _bot_reply_read(key, overrides)
+
+
+class RegistrationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    whatsapp_phone: str
+    status: str
+    shop_name: str | None
+    city: str | None
+    gstin: str | None
+    details: str | None
+    customer_id: uuid.UUID | None
+    decline_reason: str | None
+    created_at: datetime
+    decided_at: datetime | None
+
+
+class RegistrationDeclineRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+@router.get("/registrations", response_model=list[RegistrationRead])
+async def list_registrations(
+    registration_status: str | None = Query(default=None, alias="status"),
+    current_user: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+) -> list[RegistrationRead]:
+    """WhatsApp numbers not in Tally that asked to become customers."""
+    rows = await registration_service.list_requests(
+        db, tenant_id=current_user.tenant_id, status_filter=registration_status
+    )
+    return [RegistrationRead.model_validate(r) for r in rows]
+
+
+@router.post("/registrations/{request_id}/decline", response_model=RegistrationRead)
+async def decline_registration(
+    request_id: uuid.UUID,
+    payload: RegistrationDeclineRequest,
+    current_user: User = Depends(get_current_approver),
+    db: AsyncSession = Depends(get_db),
+    wa_client: MetaWhatsAppClient = Depends(get_whatsapp_client),
+) -> RegistrationRead:
+    request = await registration_service.decline_request(
+        db, actor=current_user, request_id=request_id, reason=payload.reason
+    )
+    await registration_service.announce_outcomes(
+        db, tenant_id=current_user.tenant_id, wa_client=wa_client
+    )
+    await db.refresh(request)
+    return RegistrationRead.model_validate(request)

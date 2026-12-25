@@ -23,6 +23,8 @@ export const TasksScreen: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   // Dispatch and escalation tasks are worked by sales reps (and supervisors).
   const canAct = user?.role !== "delivery_rider";
+  // Registration tasks (a new shop asking to order) are for managers and admins.
+  const isSupervisor = user?.role === "admin" || user?.role === "manager";
 
   const loadTasks = useCallback(async () => {
     setError(null);
@@ -63,18 +65,24 @@ export const TasksScreen: React.FC = () => {
 
   const renderTask = ({ item }: { item: TaskItem }) => {
     const isEscalation = item.task_type === "escalation";
-    const step = isEscalation ? null : nextFulfilmentStep(item.order_status);
+    const isRegistration = item.task_type === "registration";
+    const hasNotes = isEscalation || isRegistration;
+    const step = hasNotes ? null : nextFulfilmentStep(item.order_status);
     const busy = busyId === item.id;
     return (
       <View style={styles.card}>
         <Text style={styles.title}>
-          {isEscalation ? "CUSTOMER NEEDS HELP" : `DISPATCH ${item.order_reference ?? ""}`}
+          {isRegistration
+            ? "NEW CUSTOMER WANTS TO ORDER"
+            : isEscalation
+              ? "CUSTOMER NEEDS HELP"
+              : `DISPATCH ${item.order_reference ?? ""}`}
         </Text>
         {item.customer_name ? <Text style={styles.meta}>{item.customer_name}</Text> : null}
-        {!isEscalation && item.order_status ? (
+        {!hasNotes && item.order_status ? (
           <Text style={styles.meta}>Status: {item.order_status.replace(/_/g, " ")}</Text>
         ) : null}
-        {isEscalation && item.notes ? (
+        {hasNotes && item.notes ? (
           <Text style={styles.notes} numberOfLines={6}>
             {item.notes}
           </Text>
@@ -98,6 +106,23 @@ export const TasksScreen: React.FC = () => {
               }
             >
               <Text style={styles.btnText}>{stepLabel(step)}</Text>
+            </Pressable>
+          ) : null}
+          {isSupervisor && isRegistration ? (
+            <Pressable
+              style={[styles.btn, { backgroundColor: primaryColor }, busy && styles.disabled]}
+              disabled={busy}
+              onPress={() =>
+                run(item.id, (token) =>
+                  apiClient.resolveEscalation(
+                    token,
+                    item.id,
+                    `${item.notes ?? ""}\nLedger created in Tally by ${user?.full_name}`.trim()
+                  )
+                )
+              }
+            >
+              <Text style={styles.btnText}>Ledger Created</Text>
             </Pressable>
           ) : null}
           {canAct && isEscalation ? (

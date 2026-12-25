@@ -231,5 +231,5 @@ async def test_unregistered_number_is_answered_in_both_languages(
     s = await _seed(db_session, "hi-unknown")
     tenant: Tenant = s["tenant"]
     out = await _say(db_session, tenant, "919899999999", PLACE_GHEE, tmp_path)
-    assert t("unregistered", "en") in out.reply_text
-    assert t("unregistered", "hi") in out.reply_text
+    assert t("reg_ask", "en") in out.reply_text
+    assert t("reg_ask", "hi") in out.reply_text

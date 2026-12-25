@@ -49,7 +49,7 @@ Before onboarding a client who uses Tally in the cloud, find out which kind they
 |---|---|
 | Tally installed on a cloud Windows server or remote desktop from a hosting provider | **Yes**, if the agent can be installed on that server (or a machine on its network). Some providers lock servers down: ask them first. Then follow this guide as for an office PC. |
 | TallyPrime on AWS (Tally's own AWS hosting) | **Not verified yet.** Ask Tally or the client's Tally partner whether a customer's Windows service can run on the hosted machine and reach TallyPrime's HTTP port 9000. |
-| TallyPrime Cloud Access (Tally's managed service) | **Not supported today.** Tally states that syncing with local applications is not currently available on Cloud Access. Tell the Gunina team: this needs a different connection (see [Known limitations](#known-limitations)). |
+| TallyPrime Cloud Access (Tally's managed service) | **Only through the Gunina Tally gateway.** The agent can't be installed there, so it runs on an office PC and reaches Tally through a tunnel and the gateway ([TALLY_GATEWAY.md](TALLY_GATEWAY.md)). Tell the Gunina team: it needs a tunnel to TallyPrime's port 9000 that Tally or the client's Tally partner confirms, and a security review before the first client. |
 
 ## Step 1 – Turn on Tally's connectivity server
 
@@ -119,6 +119,24 @@ Gunina recognises a WhatsApp customer by mobile number, so for each customer led
   that customer needs manager approval in the app;
 - give each customer its own number. If a second ledger uses a number that already belongs to
   another ledger, Gunina skips it and the sync log says which ledger to fix.
+
+**GST details for bill copies (recommended)**
+
+Customers can ask the bot for a copy of a bill. It shows what Tally has:
+
+- the **HSN/SAC code** of each stock item (its GST details);
+- each customer ledger's **GSTIN** and **mailing address** (with state and PIN code);
+- the GSTIN printed on the bill itself, when the invoice carries one.
+
+Your own business address and GSTIN aren't in Tally's XML export: enter them in the admin
+console under *Tally sync → Bill copy details*.
+
+**New customers from WhatsApp**
+
+A number that isn't in Tally can ask to register: the bot collects the shop's name, city and
+GSTIN and staff get a *New customer* task (and see it under *Customers → Registration
+requests*). Create the ledger under **Sundry Debtors** with that mobile number; the next sync
+links it and the bot tells the shop it can order. Staff can also decline a request.
 
 ## Step 4 – Create the agent token (Gunina team)
 
@@ -218,9 +236,10 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
 
 ## Known limitations
 
-- **Invoice PDFs are not synced.** Tally's XML interface can't produce PDFs, so invoices appear
-  in the app as data (number, date, amount) without a download button. The cloud accepts a
-  PDF if one is supplied later.
+- **Bill copies, not Tally's invoice PDF.** Tally's XML interface can't produce PDFs, so the
+  cloud prints a *bill copy* from the bill's lines (marked as not the tax invoice, with Tally's
+  total). It shows GSTINs, addresses and HSN codes when Tally has them. A PDF uploaded for an
+  invoice is sent instead.
 - **Credit exposure** is the Tally outstanding balance plus the part of each Gunina order that
   Tally doesn't count yet. An order counts for what is still unbilled: for each item, the
   ordered quantity minus what invoices made against the Sales Order have billed (once a later
@@ -247,8 +266,12 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
   keeps its orders and bills without a number (the console shows *Moved to new ledger*), and
   the audit log records the move. Two ledgers that are both in Tally never share a number:
   the second is skipped and the sync log names both; fix the mobile in Tally.
-- **TallyPrime Cloud Access** (and possibly TallyPrime on AWS) can't be connected yet, because
-  the agent can't be installed next to Tally there. A remote connection to Tally (a tunnel with
-  an authenticating gateway in front of it) is planned only if a client needs it. Tally on a
-  hosting provider's Windows server works if the agent can be installed on it (see
-  [Tally in the cloud](#tally-in-the-cloud)).
+- **TallyPrime Cloud Access** (and possibly TallyPrime on AWS) is connected through the Gunina
+  Tally gateway ([TALLY_GATEWAY.md](TALLY_GATEWAY.md)), which allows only the agent's own
+  exports and Sales Order imports. It depends on a tunnel to Tally's port 9000 that Tally
+  hasn't confirmed for Cloud Access yet, and it needs a security review before a client uses
+  it. Tally on a hosting provider's Windows server works without it if the agent can be
+  installed there (see [Tally in the cloud](#tally-in-the-cloud)).
+- **GST details** (HSN codes, ledger GSTINs and addresses) are read from the fields TallyPrime
+  uses in its XML export, older and TallyPrime 3 layouts both; they have only been tested
+  with sample XML. Check a few bill copies against Tally's printout at go-live.

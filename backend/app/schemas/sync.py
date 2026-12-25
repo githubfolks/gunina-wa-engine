@@ -16,6 +16,8 @@ class InboundCatalogItemPayload(BaseModel):
     gst_rate: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
     stock_qty: Decimal = Field(default=Decimal("0.000"))
     is_active: bool = True
+    # HSN/SAC code from the stock item's GST details, printed on bill copies.
+    hsn_code: str | None = Field(default=None, max_length=32)
 
 
 class InboundCatalogBatchRequest(BaseModel):
@@ -29,6 +31,9 @@ class InboundCustomerPayload(BaseModel):
     tally_ledger_name: str | None = Field(default=None, max_length=255)
     credit_limit: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
     ledger_balance: Decimal = Field(default=Decimal("0.00"))
+    # From the ledger's GST and mailing details, printed on bill copies.
+    gstin: str | None = Field(default=None, max_length=32)
+    address: str | None = Field(default=None, max_length=1000)
 
 
 class InboundCustomerBatchRequest(BaseModel):
@@ -60,6 +65,7 @@ class InboundInvoiceLine(BaseModel):
     amount: Decimal
     # The Sales Order this line was billed against, when Tally records it per line.
     order_reference: str | None = Field(default=None, max_length=64)
+    hsn: str | None = Field(default=None, max_length=32)
 
 
 class InboundInvoiceCharge(BaseModel):
@@ -85,6 +91,8 @@ class InboundInvoicePayload(BaseModel):
     # Item and charge lines, used to generate a bill copy PDF for customers.
     lines: list[InboundInvoiceLine] = Field(default_factory=list, max_length=500)
     charges: list[InboundInvoiceCharge] = Field(default_factory=list, max_length=50)
+    # The GSTIN on the voucher (the customer's, as billed).
+    party_gstin: str | None = Field(default=None, max_length=32)
     # Optional: Tally's XML interface cannot render PDFs. ~10 MB once decoded.
     pdf_base64: str | None = Field(default=None, min_length=10, max_length=14_000_000)
 

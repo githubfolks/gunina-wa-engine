@@ -12,12 +12,22 @@ from app.models.audit import AuditLog
 from app.models.catalog import Customer
 from app.models.order import Conversation, Order
 from app.models.tenant import Tenant
-from app.services.bot_text import customer_language, t
+from app.services.bot_text import customer_language, t, use_tenant_texts
 
 logger = logging.getLogger(__name__)
 
 # WhatsApp allows free-form messages only within 24h of the customer's last message.
 CUSTOMER_SERVICE_WINDOW = timedelta(hours=24)
+
+
+def order_update_template(tenant: Tenant, lang: str) -> tuple[str, str, str] | None:
+    """(template name, its Meta language code, language of its status text) for a customer
+    replying in ``lang``, or None if the tenant has no order-update template."""
+    if lang == "hi" and tenant.wa_order_update_template_hi:
+        return tenant.wa_order_update_template_hi, tenant.wa_template_language_hi, "hi"
+    if tenant.wa_order_update_template:
+        return tenant.wa_order_update_template, tenant.wa_template_language, "en"
+    return None
 
 
 async def send_order_update(
@@ -26,20 +36,23 @@ async def send_order_update(
     *,
     order: Order,
     text_key: str,
-    template_status: str,
+    template_status_key: str,
 ) -> str:
     """Tell the customer about their order. Never raises.
 
     Within the 24h window the ``bot_text`` message ``text_key`` (placeholders ``{ref}`` and
     ``{total}``) is sent in the customer's language; outside it, the tenant's approved
-    order-update template (params: order reference, ``template_status``). If neither is
-    possible, or sending fails, an audit entry records it so staff can phone the customer.
+    order-update template (params: order reference, the ``bot_text`` status
+    ``template_status_key``): the Hinglish template for a Hinglish customer if the tenant has
+    one, otherwise the default template. If neither is possible, or sending fails, an audit
+    entry records it so staff can phone the customer.
     Returns "text", "template", "skipped" or "failed".
     """
     try:
         tenant = (
             await db.execute(select(Tenant).where(Tenant.id == order.tenant_id))
         ).scalar_one()
+        use_tenant_texts(tenant.bot_text_overrides)
         customer = (
             await db.execute(select(Customer).where(Customer.id == order.customer_id))
         ).scalar_one()
@@ -80,19 +93,20 @@ async def send_order_update(
                     body=text,
                 )
                 result = "text"
-            elif tenant.wa_order_update_template:
+            elif template := order_update_template(tenant, customer_language(customer)):
+                name, language_code, status_lang = template
                 await wa_client.send_template_message(
                     phone_number_id=tenant.wa_phone_number_id,
                     access_token=token,
                     to_phone=customer.whatsapp_phone,
-                    template_name=tenant.wa_order_update_template,
-                    language_code=tenant.wa_template_language,
+                    template_name=name,
+                    language_code=language_code,
                     components=[
                         {
                             "type": "body",
                             "parameters": [
                                 {"type": "text", "text": order.order_reference},
-                                {"type": "text", "text": template_status},
+                                {"type": "text", "text": t(template_status_key, status_lang)},
                             ],
                         }
                     ],

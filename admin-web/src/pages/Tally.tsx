@@ -26,6 +26,7 @@ export function TallyPage() {
       <div className="stack">
         <AgentsCard />
         <CreditCard />
+        <BillDetailsCard />
       </div>
     </>
   );
@@ -212,6 +213,57 @@ function CreditCard() {
           className="btn primary"
           disabled={busy || !valid || n === data?.exposure_max_days}
           onClick={() => run(() => api.saveCreditSettings(n), "Credit setting saved").then((ok) => ok && reload())}
+        >
+          Save
+        </button>
+      </div>
+    </Card>
+  );
+}
+
+const GSTIN_PATTERN = /^[0-9]{2}[A-Z0-9]{13}$/;
+
+function BillDetailsCard() {
+  const { data, error, reload } = useLoad(() => api.businessProfile());
+  const [address, setAddress] = useState("");
+  const [gstin, setGstin] = useState("");
+  const { busy, run } = useAction();
+  useEffect(() => {
+    if (data) {
+      setAddress(data.business_address ?? "");
+      setGstin(data.business_gstin ?? "");
+    }
+  }, [data]);
+  const cleanGstin = gstin.replace(/\s+/g, "").toUpperCase();
+  const valid = cleanGstin === "" || GSTIN_PATTERN.test(cleanGstin);
+  const changed =
+    address.trim() !== (data?.business_address ?? "") || cleanGstin !== (data?.business_gstin ?? "");
+
+  return (
+    <Card
+      title="Bill copy details"
+      subtitle="Printed at the top of the bill copies customers get on WhatsApp and in the app. Customer GSTINs, addresses and HSN codes come from Tally."
+    >
+      <ErrorAlert error={error} />
+      <label className="field">
+        Business address
+        <textarea rows={3} maxLength={500} value={address} onChange={(e) => setAddress(e.target.value)} />
+      </label>
+      <div className="row" style={{ alignItems: "flex-end" }}>
+        <label className="field" style={{ width: 260 }}>
+          GSTIN
+          <input value={gstin} maxLength={20} onChange={(e) => setGstin(e.target.value)} placeholder="e.g. 08ABCDE1234F1Z5" />
+          <span className="field-hint">{valid ? "15 characters; leave empty to hide" : "Not a valid GSTIN"}</span>
+        </label>
+        <button
+          className="btn primary"
+          disabled={busy || !valid || !changed}
+          onClick={() =>
+            run(
+              () => api.saveBusinessProfile({ business_address: address.trim() || null, business_gstin: cleanGstin || null }),
+              "Bill copy details saved",
+            ).then((ok) => ok && reload())
+          }
         >
           Save
         </button>

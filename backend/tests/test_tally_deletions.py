@@ -158,4 +158,4 @@ async def test_bot_treats_an_inactive_customer_as_unregistered(
         db_session, webhook_event_id=event.id, stt_provider=StubSTT(),
         extraction_provider=ExplodingExtractor(), storage=LocalMediaStorage(tmp_path),
     )
-    assert out.reply_text.startswith(t("unregistered", "en"))
+    assert out.reply_text.startswith(t("reg_ask", "en"))  # offered to register

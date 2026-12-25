@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { api, type CustomerRead } from "../api.ts";
-import { Badge, Card, Empty, ErrorAlert, Loading, PageHead, useAction, useLoad } from "../components/ui.tsx";
+import { api, type CustomerRead, type RegistrationRead } from "../api.ts";
+import { Badge, Card, Empty, ErrorAlert, Loading, Modal, PageHead, useAction, useLoad } from "../components/ui.tsx";
 import { formatMoney, timeAgo } from "../lib.ts";
 
 const LANGUAGE_NAMES = { en: "English", hi: "Hinglish" } as const;
@@ -43,6 +43,7 @@ export function CustomersPage() {
           />
         }
       />
+      <RegistrationsCard />
       <ErrorAlert error={error} />
       <Card flush>
         {loading && !data ? (
@@ -156,5 +157,91 @@ export function CustomersPage() {
         )}
       </Card>
     </>
+  );
+}
+
+/** WhatsApp numbers not in Tally that asked to register: staff create the ledger in Tally
+ * (it's linked at the next sync) or decline. */
+function RegistrationsCard() {
+  const { data, error, reload } = useLoad(() => api.registrations("pending"));
+  const [declining, setDeclining] = useState<RegistrationRead | null>(null);
+  const [reason, setReason] = useState("");
+  const { busy, run } = useAction();
+  if (!data?.length && !error) return null;
+
+  return (
+    <Card
+      title="Registration requests"
+      subtitle="Shops not in Tally that asked to order on WhatsApp. Create each one's ledger in Tally under Sundry Debtors with this mobile number: the next sync links it and tells the shop it can order."
+      actions={<Badge tone="warning">{data?.length ?? 0} waiting</Badge>}
+      flush
+    >
+      <ErrorAlert error={error} />
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Shop</th>
+              <th>WhatsApp</th>
+              <th>GSTIN</th>
+              <th>Asked</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {(data ?? []).map((r) => (
+              <tr key={r.id}>
+                <td>
+                  <div className="cell-main">{r.shop_name}</div>
+                  <div className="cell-sub">{r.city ?? "City not given"}</div>
+                </td>
+                <td className="mono">+{r.whatsapp_phone}</td>
+                <td className="mono">{r.gstin ?? "—"}</td>
+                <td>{timeAgo(r.created_at)}</td>
+                <td>
+                  <button className="btn" onClick={() => setDeclining(r)}>
+                    Decline
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {declining && (
+        <Modal
+          title={`Decline ${declining.shop_name ?? "this shop"}?`}
+          subtitle="The shop is told on WhatsApp that it couldn't be registered and to contact your sales desk."
+          onClose={() => setDeclining(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setDeclining(null)}>
+                Cancel
+              </button>
+              <button
+                className="btn danger"
+                disabled={busy}
+                onClick={() =>
+                  run(() => api.declineRegistration(declining.id, reason.trim() || null), "Request declined").then((ok) => {
+                    if (ok) {
+                      setDeclining(null);
+                      setReason("");
+                      reload();
+                    }
+                  })
+                }
+              >
+                Decline
+              </button>
+            </>
+          }
+        >
+          <label className="field">
+            Reason (for your records, optional)
+            <input value={reason} maxLength={500} onChange={(e) => setReason(e.target.value)} />
+          </label>
+        </Modal>
+      )}
+    </Card>
   );
 }

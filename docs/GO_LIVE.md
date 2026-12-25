@@ -21,6 +21,10 @@ reports what is still missing and exits 1 while anything fails.
   - `POSTGRES_PASSWORD`: `openssl rand -hex 24`
   - `META_GRAPH_API_BASE_URL=https://graph.facebook.com`; no `WA_SIM_*` lines (those are
     for the simulator only)
+  - Media (voice notes, photos, bill PDFs): the default `MEDIA_STORAGE_BACKEND=local` keeps
+    them on a Docker volume, which is right for one server. With more than one API or worker
+    server, use `MEDIA_STORAGE_BACKEND=s3` and the `S3_*` values (a private bucket on AWS S3,
+    Cloudflare R2, Google Cloud Storage or MinIO; see `.env.example`).
 - Start it with HTTPS:
 
   ```bash
@@ -48,6 +52,9 @@ crontab -e
 Done when one backup has run and its two files are on the remote. Do one restore into a
 scratch database before the pilot starts (the restore commands are printed by the script).
 
+The script archives the local media volume. With `MEDIA_STORAGE_BACKEND=s3` the media are in
+the bucket instead: turn on the bucket's versioning or replication there.
+
 ## 4. Tenant
 
 ```bash
@@ -58,6 +65,8 @@ docker compose exec api python -m app.cli preflight --tenant <slug>
 ```
 
 Sign in to the console as that admin and add the managers and sales reps.
+Under **Tally sync → Bill copy details**, enter the business address and GSTIN printed on
+bill copies. **Bot replies** can change any message the bot sends (optional).
 
 ## 5. Tally at the client
 

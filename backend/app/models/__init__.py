@@ -1,6 +1,12 @@
 from app.models.audit import AuditLog, SyncDirection, SyncLog
 from app.models.base import Base
-from app.models.catalog import CatalogItem, Customer, StorePolicy
+from app.models.catalog import (
+    CatalogItem,
+    Customer,
+    RegistrationRequest,
+    RegistrationStatus,
+    StorePolicy,
+)
 from app.models.order import (
     Conversation,
     ConversationState,
@@ -14,7 +20,15 @@ from app.models.order import (
     TaskType,
     WebhookEvent,
 )
-from app.models.tenant import ErpType, RefreshToken, SyncAgent, Tenant, User, UserRole
+from app.models.tenant import (
+    ErpType,
+    PushTicket,
+    RefreshToken,
+    SyncAgent,
+    Tenant,
+    User,
+    UserRole,
+)
 
 __all__ = [
     "AuditLog",
@@ -29,7 +43,10 @@ __all__ = [
     "Order",
     "OrderItem",
     "OrderStatus",
+    "PushTicket",
     "RefreshToken",
+    "RegistrationRequest",
+    "RegistrationStatus",
     "StorePolicy",
     "SyncAgent",
     "SyncDirection",

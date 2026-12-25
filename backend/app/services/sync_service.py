@@ -11,6 +11,7 @@ from sqlalchemy import and_, case, func, null, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.gst import normalize_gstin, normalize_hsn
 from app.core.phone import normalize_phone
 from app.models.audit import AuditLog, SyncDirection, SyncLog
 from app.models.catalog import CatalogItem, Customer
@@ -26,6 +27,7 @@ from app.schemas.sync import (
     OutboundOrderPayload,
 )
 from app.services.media_storage import MediaStorage, get_media_storage
+from app.services.registration_service import link_synced_customers
 
 # Orders that are approved and live. Fulfilment (packed/dispatched/...) can run ahead of the
 # TallyPrime write-back, so the outbound queue is driven by erp_sync_status, not order status.
@@ -79,6 +81,7 @@ async def sync_inbound_catalog(
                 gst_rate=item.gst_rate,
                 stock_qty=item.stock_qty,
                 is_active=item.is_active,
+                hsn_code=normalize_hsn(item.hsn_code),
             )
             .on_conflict_do_update(
                 constraint="uq_catalog_items_tenant_sku",
@@ -91,6 +94,7 @@ async def sync_inbound_catalog(
                     "gst_rate": item.gst_rate,
                     "stock_qty": item.stock_qty,
                     "is_active": item.is_active,
+                    "hsn_code": normalize_hsn(item.hsn_code),
                     "embedding": case(
                         (embedding_still_valid, CatalogItem.embedding), else_=null()
                     ),
@@ -186,6 +190,8 @@ async def _upsert_customer(
     customer.tally_ledger_name = ledger_name
     customer.credit_limit = cust.credit_limit
     customer.ledger_balance = cust.ledger_balance
+    customer.gstin = normalize_gstin(cust.gstin)
+    customer.address = (cust.address or "").strip() or None
     customer.last_synced_at = now
     customer.is_active = True  # back in Tally after being removed
     await db.flush()  # later rows in this batch must see this one
@@ -242,6 +248,11 @@ async def sync_inbound_customers(
             failed += 1
             errors.append(outcome.message)
 
+    # Shops that asked to register on WhatsApp and now have a ledger in Tally.
+    await link_synced_customers(
+        db, tenant_id=agent.tenant_id,
+        phones={normalize_phone(c.whatsapp_phone) for c in customers},
+    )
     agent.last_inbound_sync_at = now
     db.add(
         SyncLog(
@@ -439,9 +450,13 @@ async def sync_inbound_invoices(
         refs = inv.all_order_references()
         details = (
             {
-                "lines": [line.model_dump(mode="json") for line in inv.lines],
+                "lines": [
+                    {**line.model_dump(mode="json"), "hsn": normalize_hsn(line.hsn)}
+                    for line in inv.lines
+                ],
                 "charges": [charge.model_dump(mode="json") for charge in inv.charges],
                 "order_references": refs,
+                "party_gstin": normalize_gstin(inv.party_gstin),
             }
             if inv.lines or inv.charges
             else None

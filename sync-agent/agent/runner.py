@@ -277,6 +277,7 @@ async def run_forever() -> None:
         company_name=settings.tally_company_name,
         default_godown=settings.tally_default_godown,
         timeout_seconds=settings.http_timeout_seconds,
+        gateway_token=settings.tally_gateway_token,
     )
     cloud = CloudSyncClient(
         base_url=settings.cloud_api_base_url,

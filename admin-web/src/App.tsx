@@ -7,6 +7,7 @@ import { CustomersPage } from "./pages/Customers.tsx";
 import { LoginPage } from "./pages/Login.tsx";
 import { OrdersPage } from "./pages/Orders.tsx";
 import { OverviewPage } from "./pages/Overview.tsx";
+import { BotRepliesPage } from "./pages/BotReplies.tsx";
 import { TallyPage } from "./pages/Tally.tsx";
 import { UsersPage } from "./pages/Users.tsx";
 import { WhatsAppPage } from "./pages/WhatsApp.tsx";
@@ -92,6 +93,14 @@ const ROUTES: Route[] = [
     adminOnly: true,
     icon: <NavIcon d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z" />,
     render: () => <WhatsAppPage />,
+  },
+  {
+    path: "bot-replies",
+    label: "Bot replies",
+    section: "Setup",
+    adminOnly: true,
+    icon: <NavIcon d="M4 5h16v11H8l-4 4V5zM8 9h8M8 12h5" />,
+    render: () => <BotRepliesPage />,
   },
   {
     path: "tally",

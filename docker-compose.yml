@@ -16,7 +16,9 @@ x-backend: &backend
     DATABASE_URL: postgresql+asyncpg://gunina:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/gunina_wa
     REDIS_URL: redis://redis:6379/0
     RATE_LIMIT_BACKEND: redis
-    MEDIA_STORAGE_BACKEND: local
+    # local: files on the shared "media" volume (one server). s3: an S3-compatible bucket (set
+    # the S3_* values in .env), needed when API or worker run on more than one server.
+    MEDIA_STORAGE_BACKEND: ${MEDIA_STORAGE_BACKEND:-local}
     MEDIA_LOCAL_DIR: /app/storage/media
     # Only nginx (admin, fixed address below) may set X-Forwarded-For, so rate limits see
     # real client IPs instead of one shared proxy address, and nobody else can spoof them.
@@ -142,6 +144,24 @@ services:
       retries: 5
 
   # Optional TLS front door: DOMAIN=admin.example.com docker compose --profile tls up -d
+  # Only for a client on TallyPrime Cloud Access (docs/TALLY_GATEWAY.md): lets that client's
+  # sync agent reach Tally through a tunnel, allowing only the agent's own requests. Set
+  # TALLY_GATEWAY_ROUTES in .env, then: docker compose --profile tally-gateway --profile tls up -d
+  # Caddy sends https://$DOMAIN/tally/* here.
+  tally-gateway:
+    image: gunina-wa-backend:latest
+    profiles: ["tally-gateway"]
+    restart: unless-stopped
+    command: ["uvicorn", "app.tally_gateway.main:app", "--host", "0.0.0.0", "--port", "9100",
+              "--no-server-header"]
+    environment:
+      TALLY_GATEWAY_ROUTES: ${TALLY_GATEWAY_ROUTES:-{}}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
   caddy:
     image: caddy:2-alpine
     profiles: ["tls"]

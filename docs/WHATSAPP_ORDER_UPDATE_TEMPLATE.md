@@ -28,6 +28,7 @@ Gunina fills `{{2}}` with:
 
 - `approved and will be dispatched soon`
 - `could not be approved; our team will contact you`
+- `cancelled`
 
 Submit it and wait for Meta's approval (usually minutes, sometimes up to a day).
 
@@ -42,10 +43,31 @@ the name exactly as approved (e.g. `order_update`) and its language code (e.g. `
 `GET /api/v1/admin/whatsapp-config` shows the current setting. Send
 `"order_update_template": null` to stop using a template.
 
+## 3. Optional: a Hinglish template
+
+Customers who chat in Hinglish can get a Hinglish template instead. Create a second template
+the same way (Utility, the same two variables), for example named `order_update_hinglish`
+with language Hindi (`hi`):
+
+> Aapke order {{1}} ka update: order {{2}}. Koi sawaal ho to is message ka jawab dijiye.
+
+For these customers Gunina fills `{{2}}` in Hinglish:
+
+- `approve ho gaya hai aur jald dispatch hoga`
+- `approve nahi ho saka; hamari team aapse sampark karegi`
+- `cancel ho gaya hai`
+
+Set it in the console under **WhatsApp → Order update template → Hinglish template**, with its
+language code (usually `hi`). (API: add `"hinglish_template"` and
+`"hinglish_template_language"` to the same `PUT`; leaving them out keeps the current value,
+`null` removes it.) Customers in English, or any customer while no Hinglish template is set,
+get the first template. A tenant that changes these status texts under **Bot replies**
+(`template_status_*`) should keep them matching the approved template's wording.
+
 ## What the customer receives
 
 | When the decision is made | Message sent |
 |---|---|
 | Within 24h of the customer's last WhatsApp message | Free-text message with order reference and amount |
-| Later, template configured | The approved template |
+| Later, template configured | The approved template (the Hinglish one for a Hinglish customer, if set) |
 | Later, no template | Nothing. The skipped update is logged for staff follow-up |

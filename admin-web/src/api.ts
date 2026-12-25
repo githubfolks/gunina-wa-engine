@@ -159,6 +159,33 @@ export interface TaskRead {
   customer_name: string | null;
   customer_phone: string | null;
 }
+export interface RegistrationRead {
+  id: string;
+  whatsapp_phone: string;
+  status: "collecting" | "pending" | "registered" | "declined";
+  shop_name: string | null;
+  city: string | null;
+  gstin: string | null;
+  details: string | null;
+  customer_id: string | null;
+  decline_reason: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface BotReply {
+  key: string;
+  placeholders: string[];
+  max_length: number;
+  default: { en: string; hi: string };
+  custom: { en?: string; hi?: string };
+}
+
+export interface BusinessProfile {
+  business_address: string | null;
+  business_gstin: string | null;
+}
+
 export interface CustomerRead {
   id: string;
   // null: the ledger was deleted in Tally and a new ledger took its mobile number
@@ -184,6 +211,8 @@ export interface WhatsAppConfig {
   has_verify_token: boolean;
   order_update_template: string | null;
   template_language: string;
+  hinglish_template: string | null;
+  hinglish_template_language: string;
 }
 
 // ---------------------------------------------------------------- endpoints
@@ -258,10 +287,12 @@ export const api = {
     wa_app_secret: string;
     wa_verify_token: string;
   }) => request<WhatsAppConfig>("PUT", "/admin/whatsapp-config", { body }),
-  saveTemplates: (order_update_template: string | null, template_language: string) =>
-    request<WhatsAppConfig>("PUT", "/admin/whatsapp-templates", {
-      body: { order_update_template, template_language },
-    }),
+  saveTemplates: (body: {
+    order_update_template: string | null;
+    template_language: string;
+    hinglish_template: string | null;
+    hinglish_template_language: string;
+  }) => request<WhatsAppConfig>("PUT", "/admin/whatsapp-templates", { body }),
 
   syncAgents: () => request<SyncAgentRead[]>("GET", "/admin/sync-agents"),
   createSyncAgent: (device_name: string) =>
@@ -275,4 +306,14 @@ export const api = {
     request<{ exposure_max_days: number }>("PUT", "/admin/credit-settings", {
       body: { exposure_max_days },
     }),
+  registrations: (status: string) =>
+    request<RegistrationRead[]>("GET", "/registrations", { query: { status } }),
+  declineRegistration: (id: string, reason: string | null) =>
+    request<RegistrationRead>("POST", `/registrations/${id}/decline`, { body: { reason } }),
+  botReplies: () => request<BotReply[]>("GET", "/admin/bot-replies"),
+  saveBotReply: (key: string, body: { en?: string; hi?: string }) =>
+    request<BotReply>("PUT", `/admin/bot-replies/${encodeURIComponent(key)}`, { body }),
+  businessProfile: () => request<BusinessProfile>("GET", "/admin/business-profile"),
+  saveBusinessProfile: (body: BusinessProfile) =>
+    request<BusinessProfile>("PUT", "/admin/business-profile", { body }),
 };

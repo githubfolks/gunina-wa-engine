@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_sync_agent
 from app.core.database import get_db
+from app.integrations.whatsapp_client import MetaWhatsAppClient, get_whatsapp_client
 from app.models.tenant import SyncAgent
 from app.schemas.sync import (
     InboundCatalogBatchRequest,
@@ -22,6 +23,7 @@ from app.schemas.tenant import SyncAgentRead
 from app.services.embedding_service import enqueue_embedding_job
 from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.queue import JobEnqueuer, get_job_enqueuer
+from app.services.registration_service import announce_outcomes
 from app.services.sync_service import (
     ack_outbound_order,
     cancel_missing_invoices,
@@ -66,8 +68,12 @@ async def inbound_customers(
     payload: InboundCustomerBatchRequest,
     agent: SyncAgent = Depends(get_current_sync_agent),
     db: AsyncSession = Depends(get_db),
+    wa_client: MetaWhatsAppClient = Depends(get_whatsapp_client),
 ) -> InboundSyncSummary:
-    return await sync_inbound_customers(db, agent=agent, customers=payload.customers)
+    summary = await sync_inbound_customers(db, agent=agent, customers=payload.customers)
+    # Shops whose registration this sync completed are told they can order.
+    await announce_outcomes(db, tenant_id=agent.tenant_id, wa_client=wa_client)
+    return summary
 
 
 @router.post("/inbound/catalog/complete", response_model=InboundSyncSummary)

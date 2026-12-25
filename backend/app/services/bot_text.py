@@ -1,11 +1,15 @@
 """Every message the WhatsApp bot sends to customers, in English ("en") and Hinglish ("hi":
 Hindi written in English letters, the way most retailers type).
 
-To change the bot's wording, edit it here. Keep the ``{placeholders}`` of a message the same
-in both languages. Meta limits that apply: button titles 20 characters, list row titles 24,
-row descriptions 72 (``tests/test_hindi_replies.py`` checks them).
+These are the defaults. A tenant can replace any of them from the console (Bot replies);
+``t()`` uses the tenant's text once ``use_tenant_texts`` has been called for the message
+being handled. Keep the ``{placeholders}`` of a message the same in both languages. Meta
+limits that apply: button titles 20 characters, list row titles 24, row descriptions 72
+(``tests/test_hindi_replies.py`` checks them; ``check_custom_text`` checks a tenant's).
 """
 
+import string
+from contextvars import ContextVar
 from typing import Any
 
 LANGUAGES = ("en", "hi")
@@ -27,11 +31,41 @@ TEXT: dict[str, dict[str, str]] = {
         "chhoti honi chahiye). Kripya dobara bhejein, ya order message mein type karke "
         "bhejein. Hamari team ko bhi bata diya gaya hai.",
     },
-    "unregistered": {
-        "en": "Your WhatsApp number is not yet linked to a registered account. "
-        "Please contact our sales desk for assistance.",
-        "hi": "Aapka WhatsApp number abhi kisi registered account se juda nahi hai. "
-        "Kripya hamare sales desk se sampark karein.",
+    # ---- registration of numbers not in Tally
+    "reg_ask": {
+        "en": "Welcome! This WhatsApp number isn't registered with us yet. To register, "
+        "reply with your shop name, city and GSTIN (if you have one), for example: "
+        "Sharma Kirana, Jaipur, 08ABCDE1234F1Z5",
+        "hi": "Namaste! Yeh WhatsApp number abhi hamare paas registered nahi hai. Register "
+        "karne ke liye apni dukaan ka naam, shehar aur GSTIN (agar hai) bhejiye, jaise: "
+        "Sharma Kirana, Jaipur, 08ABCDE1234F1Z5",
+    },
+    "reg_need_details": {
+        "en": "Please type your shop name and city (and GSTIN if you have one) to register.",
+        "hi": "Register karne ke liye apni dukaan ka naam aur shehar likh kar bhejiye "
+        "(GSTIN ho to woh bhi).",
+    },
+    "reg_received": {
+        "en": "Thank you, {shop}! Our team will set up your account and message you here "
+        "once you can order.",
+        "hi": "Dhanyavaad, {shop}! Hamari team aapka account bana degi aur order kar sakne "
+        "par aapko yahin message karegi.",
+    },
+    "reg_pending": {
+        "en": "Your registration is with our team. We'll message you here once you can order.",
+        "hi": "Aapka registration hamari team ke paas hai. Order kar sakne par hum aapko "
+        "yahin message karenge.",
+    },
+    "reg_done": {
+        "en": "Your account is ready, {name}! Send \"hi\" to see the menu and place your "
+        "first order.",
+        "hi": "Aapka account taiyaar hai, {name}! Menu dekhne aur pehla order dene ke liye "
+        "\"hi\" bhejiye.",
+    },
+    "reg_declined": {
+        "en": "Sorry, we couldn't register this number. Please contact our sales desk.",
+        "hi": "Maaf kijiye, yeh number register nahi ho saka. Kripya hamare sales desk se "
+        "sampark karein.",
     },
     # ---- opt-out and language
     "opt_out": {
@@ -372,6 +406,19 @@ TEXT: dict[str, dict[str, str]] = {
         "hi": "Aapka order {ref} cancel kar diya gaya hai. "
         "Koi sawaal ho to hamse sampark karein.",
     },
+    # Status text for the order-update template (its {{2}}), in the template's language.
+    "template_status_approved": {
+        "en": "approved and will be dispatched soon",
+        "hi": "approve ho gaya hai aur jald dispatch hoga",
+    },
+    "template_status_rejected": {
+        "en": "could not be approved; our team will contact you",
+        "hi": "approve nahi ho saka; hamari team aapse sampark karegi",
+    },
+    "template_status_cancelled": {
+        "en": "cancelled",
+        "hi": "cancel ho gaya hai",
+    },
 }
 
 
@@ -379,10 +426,72 @@ def normalize_language(lang: str | None) -> str:
     return lang if lang in LANGUAGES else DEFAULT_LANGUAGE
 
 
+# The tenant's own texts ({key: {lang: text}}) for the message being handled. Set by each
+# entry point that sends bot texts once it knows the tenant; every asyncio task (API request,
+# worker job) has its own copy.
+_tenant_texts: ContextVar[dict[str, dict[str, str]] | None] = ContextVar(
+    "tenant_texts", default=None
+)
+
+# WhatsApp limits: button titles 20 characters, list row titles 24, row descriptions 72,
+# message bodies 4096.
+MENU_ROW_KEYS = ("menu_order", "menu_reorder", "menu_status", "menu_balance", "menu_bills",
+                 "menu_staff", "menu_language")
+
+
+def max_length(key: str) -> int:
+    if key.startswith("btn_") or key == "menu_button":
+        return 20
+    if key in MENU_ROW_KEYS:
+        return 24
+    if key.endswith("_desc") and key.removesuffix("_desc") in MENU_ROW_KEYS:
+        return 72
+    return 4096
+
+
+def placeholders(text: str) -> set[str]:
+    return {name for _, name, _, _ in string.Formatter().parse(text) if name is not None}
+
+
+def check_custom_text(key: str, text: str) -> str | None:
+    """Why ``text`` can't replace message ``key`` (None if it can): it must keep exactly the
+    default's placeholders and fit WhatsApp's limit for that kind of text."""
+    if not text.strip():
+        return "Text is empty"
+    limit = max_length(key)
+    if len(text) > limit:
+        return f"At most {limit} characters for this text"
+    wanted = placeholders(TEXT[key]["en"])
+    if not wanted:
+        # Sent as written, never formatted: a brace would look like a missing value.
+        return "Curly braces aren't allowed in this text" if "{" in text or "}" in text else None
+    try:
+        used = placeholders(text)
+    except ValueError:
+        return "Unmatched { or }: write {{ and }} for literal braces"
+    if used != wanted:
+        names = ", ".join("{" + n + "}" for n in sorted(wanted)) or "none"
+        return f"Placeholders must be exactly: {names}"
+    return None
+
+
+def use_tenant_texts(overrides: dict[str, dict[str, str]] | None) -> None:
+    """Use a tenant's own texts for the rest of the current task (None or {}: defaults)."""
+    _tenant_texts.set(overrides or {})
+
+
 def t(key: str, lang: str | None = None, **params: Any) -> str:
-    """The message ``key`` in ``lang`` (English if unknown), with ``params`` filled in."""
-    text = TEXT[key][normalize_language(lang)]
-    return text.format(**params) if params else text
+    """The message ``key`` in ``lang`` (English if unknown), with ``params`` filled in: the
+    tenant's own text if it set one, otherwise the default."""
+    lang = normalize_language(lang)
+    default = TEXT[key][lang]
+    custom = (_tenant_texts.get() or {}).get(key, {}).get(lang)
+    if custom:
+        try:
+            return custom.format(**params) if params else custom
+        except (KeyError, IndexError, ValueError):
+            pass  # saved before a placeholder changed: never send a broken message
+    return default.format(**params) if params else default
 
 
 def customer_language(customer: Any) -> str:

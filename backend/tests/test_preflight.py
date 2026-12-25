@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +22,7 @@ from app.preflight import (
     render,
     run_preflight,
 )
+from app.services.media_storage import LocalMediaStorage
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
 
@@ -135,16 +137,19 @@ async def test_agent_that_never_connected_fails_and_a_stale_one_warns(
     assert any("last seen" in m for m in _by_status(stale, Status.WARN))
 
 
-async def test_services_and_the_full_run(db_session: AsyncSession) -> None:
+async def test_services_and_the_full_run(db_session: AsyncSession, tmp_path: Path) -> None:
+    media = LocalMediaStorage(tmp_path)
     services = await check_services(db_session, get_settings())
     assert [c.message for c in services][:2] == ["reachable", "pgvector installed"]
 
-    none = await run_preflight(db_session, get_settings())
+    none = await run_preflight(db_session, get_settings(), media=media)
+    assert any(m.startswith("stored on local disk") for m in _by_status(none, Status.PASS))
     assert "no active tenants: run create-tenant" in _by_status(none, Status.FAIL)
 
     await _tenant(db_session)
     await db_session.commit()
-    only = await run_preflight(db_session, get_settings(), tenant_slug="ready-traders")
+    only = await run_preflight(db_session, get_settings(), tenant_slug="ready-traders",
+                               media=media)
     assert any(c.area == "tenant ready-traders" for c in only)
     assert render(only).splitlines()[-1].endswith("failed")
 

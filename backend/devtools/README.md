@@ -157,4 +157,4 @@ uv run python -m devtools.wa_sim --tenant <slug> --phone 919000000001 --script m
 | `webhook refused (503)` | The tenant has no app secret set |
 | `the backend ignored the message` | `--phone-number-id` differs from the tenant's phone number ID |
 | `no reply within 45s` | The worker isn't running, or `META_GRAPH_API_BASE_URL` doesn't point at the stub for the worker |
-| "not yet linked to a registered account" | No customer with this number: sync it from Tally |
+| "This WhatsApp number isn't registered with us yet" | No customer with this number: sync it from Tally (or finish the registration and add the ledger) |

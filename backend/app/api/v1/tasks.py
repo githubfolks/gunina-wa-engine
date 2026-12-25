@@ -8,7 +8,7 @@ from app.api.deps import Page, get_current_approver, get_current_user, get_page
 from app.core.database import get_db
 from app.integrations.whatsapp_client import MetaWhatsAppClient, get_whatsapp_client
 from app.models.audit import AuditLog
-from app.models.catalog import Customer
+from app.models.catalog import Customer, RegistrationRequest
 from app.models.order import ErpSyncStatus, Order, Task
 from app.models.tenant import User
 from app.schemas.order import (
@@ -46,9 +46,10 @@ async def list_tasks(
             detail="Insufficient permissions for this operation",
         )
     stmt = (
-        select(Task, Order, Customer)
+        select(Task, Order, Customer, RegistrationRequest)
         .outerjoin(Order, Order.id == Task.order_id)
         .outerjoin(Customer, Customer.id == Task.customer_id)
+        .outerjoin(RegistrationRequest, RegistrationRequest.id == Task.registration_request_id)
         .where(Task.tenant_id == current_user.tenant_id)
     )
     if task_type:
@@ -57,10 +58,15 @@ async def list_tasks(
         stmt = stmt.where(Task.status == task_status)
     stmt = page.apply(stmt.order_by(Task.created_at.desc()), Task.id)
     rows = (await db.execute(stmt)).all()
-    return [task_read(task, order, customer) for task, order, customer in rows]
+    return [task_read(task, order, customer, reg) for task, order, customer, reg in rows]
 
 
-def task_read(task: Task, order: Order | None, customer: Customer | None) -> TaskRead:
+def task_read(
+    task: Task,
+    order: Order | None,
+    customer: Customer | None,
+    registration: RegistrationRequest | None = None,
+) -> TaskRead:
     read = TaskRead.model_validate(task)
     if order is not None:
         read.order_reference = order.order_reference
@@ -68,6 +74,11 @@ def task_read(task: Task, order: Order | None, customer: Customer | None) -> Tas
     if customer is not None:
         read.customer_name = customer.name
         read.customer_phone = customer.whatsapp_phone
+    elif registration is not None:  # a shop not in Tally yet
+        read.customer_name = ", ".join(
+            p for p in (registration.shop_name, registration.city) if p
+        ) or None
+        read.customer_phone = registration.whatsapp_phone
     return read
 
 
@@ -103,7 +114,7 @@ async def approve_task(
         wa_client,
         order=order,
         text_key="update_approved",
-        template_status="approved and will be dispatched soon",
+        template_status_key="template_status_approved",
     )
     return response
 
@@ -131,7 +142,7 @@ async def reject_task(
         wa_client,
         order=order,
         text_key="update_rejected",
-        template_status="could not be approved; our team will contact you",
+        template_status_key="template_status_rejected",
     )
     return response
 
@@ -184,7 +195,7 @@ async def cancel_order_endpoint(
         wa_client,
         order=order,
         text_key="update_cancelled",
-        template_status="cancelled",
+        template_status_key="template_status_cancelled",
     )
     return response
 

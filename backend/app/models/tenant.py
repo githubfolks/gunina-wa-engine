@@ -41,16 +41,29 @@ class Tenant(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     wa_app_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     wa_verify_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     branding_config: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    # The tenant's own wording for bot replies: {text key: {"en": ..., "hi": ...}}; keys and
+    # languages not set use the defaults in bot_text.py.
+    bot_text_overrides: Mapped[dict[str, dict[str, str]]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default="{}"
+    )
     # Meta-approved template for order updates sent outside WhatsApp's 24h reply window.
     wa_order_update_template: Mapped[str | None] = mapped_column(String(512), nullable=True)
     wa_template_language: Mapped[str] = mapped_column(
         String(16), nullable=False, default="en", server_default="en"
+    )
+    # Optional second template in Hinglish, sent to customers who reply in Hinglish.
+    wa_order_update_template_hi: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    wa_template_language_hi: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="hi", server_default="hi"
     )
     # Orders already written to Tally keep counting toward credit exposure until invoiced,
     # but at most this many days (covers invoices raised without picking the Sales Order).
     exposure_max_days: Mapped[int] = mapped_column(
         Integer, nullable=False, default=30, server_default="30"
     )
+    # Printed on bill copies (Tally's XML export doesn't carry the company's own details).
+    business_address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    business_gstin: Mapped[str | None] = mapped_column(String(15), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 
@@ -68,6 +81,16 @@ class User(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     role: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     fcm_tokens: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class PushTicket(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
+    """An Expo push ticket waiting for its receipt. Expo reports most dead device tokens only
+    in the receipt (about 15 minutes after sending), so the token is kept with the ticket."""
+
+    __tablename__ = "push_tickets"
+
+    ticket_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    token: Mapped[str] = mapped_column(String(512), nullable=False)
 
 
 class SyncAgent(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
