@@ -1,9 +1,11 @@
 #!/usr/bin/env sh
 # Back up the Postgres database and the media volume of the Docker stack.
 #   deploy/backup.sh [backup-dir]        (default ./backups; keeps the last 14 of each)
-# Schedule it daily, e.g. cron: 30 2 * * * cd /srv/gunina && deploy/backup.sh /srv/backups
-# Copy the backup dir off this server (object storage, another host): a backup on the same
-# disk doesn't survive losing the disk.
+# Schedule it daily, e.g. cron:
+#   30 2 * * * cd /srv/gunina && BACKUP_REMOTE=offsite:gunina-backups deploy/backup.sh /srv/backups >> /var/log/gunina-backup.log 2>&1
+# A backup on the same disk doesn't survive losing the disk: set BACKUP_REMOTE to an rclone
+# remote (object storage, another host; see `rclone config`) and each new backup is copied
+# there. The copy keeps every backup; expire old ones with the storage's lifecycle rules.
 set -eu
 
 DEST="${1:-./backups}"
@@ -23,6 +25,14 @@ docker compose run --rm --no-deps -T -v "$(cd "$DEST" && pwd)":/backup --entrypo
 for kind in db media; do
   ls -1t "$DEST"/"$kind"-* 2>/dev/null | tail -n +"$((KEEP + 1))" | xargs -r rm -f
 done
+
+if [ -n "${BACKUP_REMOTE:-}" ]; then
+  echo "Copying off the server to $BACKUP_REMOTE..."
+  rclone copy "$DEST/db-$STAMP.dump" "$BACKUP_REMOTE"
+  rclone copy "$DEST/media-$STAMP.tar.gz" "$BACKUP_REMOTE"
+else
+  echo "warning: BACKUP_REMOTE is not set; this backup exists only on this server" >&2
+fi
 
 echo "Done: $DEST/db-$STAMP.dump, $DEST/media-$STAMP.tar.gz"
 echo "Restore DB:    docker compose exec -T db pg_restore -U gunina -d gunina_wa --clean --if-exists < $DEST/db-$STAMP.dump"

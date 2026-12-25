@@ -5,6 +5,8 @@
 
     docker compose run --rm -it api python -m app.cli create-tenant ...
 
+    docker compose exec api python -m app.cli preflight [--tenant sharma-traders]
+
 The admin password is prompted for (or generated and printed once when there is no terminal),
 so it never appears in shell history or process lists.
 """
@@ -135,6 +137,17 @@ async def _create_tenant(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _preflight(args: argparse.Namespace) -> int:
+    from app.core.config import get_settings
+    from app.core.database import AsyncSessionLocal
+    from app.preflight import Status, render, run_preflight
+
+    async with AsyncSessionLocal() as db:
+        checks = await run_preflight(db, get_settings(), tenant_slug=args.tenant)
+    print(render(checks))
+    return 1 if any(c.status is Status.FAIL for c in checks) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -144,9 +157,15 @@ def main(argv: list[str] | None = None) -> int:
     create.add_argument("--admin-email", required=True)
     create.add_argument("--admin-phone", required=True)
     create.add_argument("--admin-name", required=True)
+    preflight = sub.add_parser(
+        "preflight", help="Check settings, services and tenants before go-live"
+    )
+    preflight.add_argument("--tenant", help="check only this tenant slug")
     args = parser.parse_args(argv)
     if args.command == "create-tenant":
         return asyncio.run(_create_tenant(args))
+    if args.command == "preflight":
+        return asyncio.run(_preflight(args))
     return 2
 
 
