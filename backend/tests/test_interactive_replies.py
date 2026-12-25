@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -166,6 +167,72 @@ async def test_typed_confirm_still_works_alongside_buttons(
     assert "reply CONFIRM or CANCEL" in summary.reply_text
     placed = await _say(db_session, tenant, phone, CONFIRM, tmp_path)
     assert placed.order_reference is not None
+
+
+async def _type(
+    db: AsyncSession, tenant: Tenant, phone: str, text: str, tmp: Path
+) -> OrchestrationOutcome:
+    """A typed message that must be handled without the AI."""
+    event = WebhookEvent(
+        tenant_id=tenant.id, meta_message_id=f"wamid.K{next(_ids)}", sender_phone=phone,
+        message_type="text", text_body=text, payload_hash="h", signature_valid=True,
+        processing_status="ready_for_ai",
+    )
+    db.add(event)
+    await db.commit()
+    return await process_ready_webhook_event(
+        db, webhook_event_id=event.id, stt_provider=StubSTT(),
+        extraction_provider=ExplodingExtractor(), storage=LocalMediaStorage(tmp),
+    )
+
+
+@pytest.mark.parametrize("text", ["CONFIRM", " Confirm! ", "ok  confirm", "कन्फर्म"])
+async def test_typed_confirm_keyword_places_the_order_without_the_ai(
+    db_session: AsyncSession, tmp_path: Path, text: str
+) -> None:
+    s = await _seed(db_session, "kw-confirm")
+    tenant, phone = s["tenant"], s["customer"].whatsapp_phone
+    await _say(db_session, tenant, phone, PLACE_GHEE, tmp_path)
+
+    placed = await _type(db_session, tenant, phone, text, tmp_path)
+    assert placed.order_reference is not None
+    assert len(await _orders(db_session)) == 1
+
+
+@pytest.mark.parametrize("text", ["CANCEL", "cancel order.", "Cancel karo"])
+async def test_typed_cancel_keyword_discards_the_draft_without_the_ai(
+    db_session: AsyncSession, tmp_path: Path, text: str
+) -> None:
+    s = await _seed(db_session, "kw-cancel")
+    tenant, phone = s["tenant"], s["customer"].whatsapp_phone
+    await _say(db_session, tenant, phone, PLACE_GHEE, tmp_path)
+
+    out = await _type(db_session, tenant, phone, text, tmp_path)
+    assert out.reply_text == DRAFT_CANCELLED_REPLY and out.show_menu
+    conv = (await db_session.execute(
+        select(Conversation).execution_options(populate_existing=True)
+    )).scalar_one()
+    assert conv.state == ConversationState.IDLE.value and conv.draft_payload == {}
+    assert await _orders(db_session) == []
+
+
+async def test_keywords_go_to_the_ai_without_an_open_draft_or_inside_a_longer_message(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    s = await _seed(db_session, "kw-ai")
+    tenant, phone = s["tenant"], s["customer"].whatsapp_phone
+    unclear = AIExtractionResult(intent=CustomerIntent.UNCLEAR, confidence=0.9)
+
+    # No open draft: "confirm" means nothing on its own, so the AI decides.
+    out = await _say(db_session, tenant, phone, unclear, tmp_path, text="confirm")
+    assert out.show_menu and out.order_reference is None
+
+    # Open draft, but more than the keyword: the AI reads the rest of the message.
+    await _say(db_session, tenant, phone, PLACE_GHEE, tmp_path)
+    out = await _say(db_session, tenant, phone, unclear, tmp_path,
+                     text="confirm but make the ghee 5")
+    assert out.order_reference is None
+    assert await _orders(db_session) == []
 
 
 async def test_edit_keeps_the_draft_and_cancel_discards_it_with_the_menu(
