@@ -141,6 +141,16 @@ SHORT_BUTTON_PROMPT = t("short_button_prompt", "en")
 
 # WhatsApp opt-out keywords (exact message, case-insensitive). Opted-out customers still get
 # replies when they write to us, but no proactive order updates or templates.
+# Typed answers to an open order summary, matched on the whole message (see _whole_message),
+# so they work without the AI. Anything longer ("confirm but make ghee 5") goes to the AI.
+CONFIRM_KEYWORDS = frozenset({
+    "confirm", "confirmed", "confirm order", "yes confirm", "ok confirm", "haan confirm",
+    "\u0915\u0928\u094d\u092b\u0930\u094d\u092e",  # कन्फर्म
+})
+CANCEL_KEYWORDS = frozenset({
+    "cancel", "cancel order", "cancel karo", "cancel kar do",
+    "\u0915\u0948\u0902\u0938\u0932",  # कैंसल
+})
 OPT_OUT_KEYWORDS = frozenset({"stop", "unsubscribe", "stop all", "opt out", "optout"})
 OPT_IN_KEYWORDS = frozenset({"start", "subscribe", "unstop", "opt in", "optin"})
 OPT_OUT_REPLY = t("opt_out", "en")
@@ -168,6 +178,27 @@ def _whole_message(event: WebhookEvent) -> str | None:
     if event.message_type != "text" or not event.text_body:
         return None
     return " ".join(event.text_body.strip().lower().split()).strip(".!")
+
+
+def _draft_keyword(event: WebhookEvent, conv: Conversation) -> str | None:
+    """Return "confirm" / "cancel" when the whole message is that keyword and an order summary
+    is waiting for an answer; None otherwise (the message then goes to the AI as usual)."""
+    if not _open_draft_items(conv):
+        return None
+    text = _whole_message(event)
+    if text in CONFIRM_KEYWORDS:
+        return "confirm"
+    if text in CANCEL_KEYWORDS:
+        return "cancel"
+    return None
+
+
+def _cancel_draft(conv: Conversation, lang: str) -> OrchestrationOutcome:
+    conv.state = ConversationState.IDLE.value
+    conv.draft_payload = {}
+    return OrchestrationOutcome(
+        reply_text=t("draft_cancelled", lang), conversation_state=conv.state, show_menu=True
+    )
 
 
 def _opt_keyword(event: WebhookEvent) -> str | None:
@@ -443,6 +474,20 @@ async def process_ready_webhook_event(
                 embedding_provider=embedding_provider,
                 storage=media_storage,
             )
+        elif (keyword := _draft_keyword(event, conv)) is not None:
+            # Typed CONFIRM / CANCEL is as certain as a button tap: no AI, so it works when
+            # the AI is down, as the summary's "reply CONFIRM or CANCEL" promises.
+            if keyword == "confirm":
+                outcome = await _confirm_draft(
+                    db=db,
+                    tenant=tenant,
+                    customer=customer,
+                    conv=conv,
+                    event=event,
+                    embedding_provider=embedding_provider,
+                )
+            else:
+                outcome = _cancel_draft(conv, customer_language(customer))
         elif (choice := LANGUAGE_KEYWORDS.get(_whole_message(event) or "")) is not None:
             _learn_language(customer, choice, source="customer")
             outcome = OrchestrationOutcome(
@@ -1014,13 +1059,7 @@ async def _handle_reply_tap(
                 reply_text=t("edit_draft", lang), conversation_state=conv.state
             )
         if action == "cancel":
-            conv.state = ConversationState.IDLE.value
-            conv.draft_payload = {}
-            return OrchestrationOutcome(
-                reply_text=t("draft_cancelled", lang),
-                conversation_state=conv.state,
-                show_menu=True,
-            )
+            return _cancel_draft(conv, lang)
 
     if reply_id in ("lang:en", "lang:hi"):
         choice = reply_id.removeprefix("lang:")
