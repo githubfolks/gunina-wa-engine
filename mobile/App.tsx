@@ -4,17 +4,19 @@ import { ActivityIndicator, Pressable, SafeAreaView, StyleSheet, Text, View } fr
 
 import { AuthProvider, useAuth } from "./src/context/AuthContext";
 import { ApprovalsScreen } from "./src/screens/ApprovalsScreen";
+import { CustomersScreen } from "./src/screens/CustomersScreen";
 import { InvoicesScreen } from "./src/screens/InvoicesScreen";
 import { LoginScreen } from "./src/screens/LoginScreen";
 import { OrdersScreen } from "./src/screens/OrdersScreen";
 import { TasksScreen } from "./src/screens/TasksScreen";
 
-type TabKey = "approvals" | "orders" | "tasks" | "invoices";
+type TabKey = "approvals" | "orders" | "tasks" | "customers" | "invoices";
 
 const MainShell: React.FC = () => {
   const { restoring, user, branding, primaryColor, logout } = useAuth();
   const isApprover = user?.role === "admin" || user?.role === "manager";
   const isStaff = user?.role !== "dealer";
+  const canSeeCustomers = isApprover || user?.role === "sales_rep";
 
   const [activeTab, setActiveTab] = useState<TabKey>(isApprover ? "approvals" : "orders");
 
@@ -34,6 +36,7 @@ const MainShell: React.FC = () => {
     { key: "approvals", label: "Approvals", visible: isApprover },
     { key: "orders", label: "Orders", visible: true },
     { key: "tasks", label: "Tasks", visible: isStaff },
+    { key: "customers", label: "Customers", visible: canSeeCustomers },
     { key: "invoices", label: "Invoices", visible: true },
   ];
 
@@ -58,6 +61,7 @@ const MainShell: React.FC = () => {
         {activeTab === "approvals" && isApprover ? <ApprovalsScreen /> : null}
         {activeTab === "orders" ? <OrdersScreen /> : null}
         {activeTab === "tasks" && isStaff ? <TasksScreen /> : null}
+        {activeTab === "customers" && canSeeCustomers ? <CustomersScreen /> : null}
         {activeTab === "invoices" ? <InvoicesScreen /> : null}
       </View>
 
@@ -120,5 +124,5 @@ const styles = StyleSheet.create({
     backgroundColor: "#FFFFFF",
   },
   tab: { flex: 1, paddingVertical: 14, alignItems: "center" },
-  tabText: { fontSize: 13, color: "#64748B" },
+  tabText: { fontSize: 12, color: "#64748B" },
 });

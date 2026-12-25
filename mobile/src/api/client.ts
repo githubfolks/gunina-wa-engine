@@ -4,6 +4,7 @@ import type {
   InvoiceDownloadLink,
   InvoiceItem,
   OrderItemSummary,
+  SalesRepOption,
   TaskItem,
   TenantBranding,
   TokenPair,
@@ -145,7 +146,30 @@ export const apiClient = {
       body: { status: "completed", notes },
     }),
 
-  listCustomers: (token: string) => request<CustomerLedger[]>("/customers", { token }),
+  /** All customers, read 500 at a time (the API's largest page). */
+  listCustomers: async (token: string): Promise<CustomerLedger[]> => {
+    const pageSize = 500;
+    const all: CustomerLedger[] = [];
+    for (let offset = 0; ; offset += pageSize) {
+      const page = await request<CustomerLedger[]>(
+        `/customers?limit=${pageSize}&offset=${offset}`,
+        { token }
+      );
+      all.push(...page);
+      if (page.length < pageSize) return all;
+    }
+  },
+
+  /** Active sales reps (admins and managers only). */
+  listSalesReps: (token: string) => request<SalesRepOption[]>("/sales-reps", { token }),
+
+  /** Assign the customer to a rep, or with null unassign; their open tasks follow. */
+  assignSalesRep: (token: string, customerId: string, salesRepId: string | null) =>
+    request<CustomerLedger>(`/customers/${encodeURIComponent(customerId)}/sales-rep`, {
+      method: "PUT",
+      token,
+      body: { sales_rep_id: salesRepId },
+    }),
 
   listInvoices: (token: string) => request<InvoiceItem[]>("/invoices", { token }),
 

@@ -65,6 +65,10 @@ export interface CustomerLedger {
   credit_limit: string;
   ledger_balance: string;
   last_synced_at: string | null;
+  assigned_sales_rep_id: string | null;
+  reply_language: "en" | "hi" | null;
+  /** False when the ledger is no longer in Tally. */
+  is_active: boolean;
 }
 
 export interface InvoiceItem {
@@ -81,4 +85,9 @@ export interface InvoiceItem {
 export interface InvoiceDownloadLink {
   download_path: string;
   expires_in_seconds: number;
+}
+
+export interface SalesRepOption {
+  id: string;
+  full_name: string;
 }
