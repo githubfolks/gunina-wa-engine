@@ -86,8 +86,31 @@ Then open http://127.0.0.1:9200/. The page looks like a phone chat:
 
 The page and the Graph API stub share one port, so the backend setup is the same as for the
 terminal. With Docker, run with `--host 0.0.0.0 --public-url http://host.docker.internal:9200`
-and still open http://127.0.0.1:9200/. Anyone who can reach that port can message the bot as
+and still open http://127.0.0.1:9200/, or run the simulator inside the stack (next section). Anyone who can reach that port can message the bot as
 any customer, so keep the default `--host 127.0.0.1` outside Docker.
+
+## In the Docker stack
+
+`docker-compose.yml` has an optional `wa-sim` service (profile `sim`) that runs the browser
+simulator next to the API and worker. It uses the backend image with `backend/devtools` mounted
+read-only, so the production image stays free of dev tools. In `.env`:
+
+```
+META_GRAPH_API_BASE_URL=http://wa-sim:9200
+WA_SIM_TENANT=<tenant slug>
+WA_SIM_APP_SECRET=<the tenant's WhatsApp app secret>
+# WA_SIM_PORT=9200            host port for the chat page
+# WA_SIM_PHONE_NUMBER_ID=...  if the tenant's phone number ID isn't 100000000000001
+```
+
+```bash
+docker compose --profile sim up -d --build
+open http://127.0.0.1:9200/
+docker compose logs -f wa-sim
+```
+
+Without `--profile sim` the service doesn't start. Remove the `META_GRAPH_API_BASE_URL` line
+and recreate the API and worker to send real WhatsApp messages again.
 
 ## Commands
 
