@@ -709,6 +709,10 @@ async def fail_event(
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
+    if customer is not None and has_devanagari(event.text_body):
+        # The rollback above also undid the language learned from this message: learn it
+        # again so the apology goes out in Hindi, as any other reply to it would.
+        _learn_language(customer, "hi", source="auto")
     escalation = None
     if customer is not None:
         await _get_or_create_conversation(db, tenant_id=tenant.id, customer=customer)

@@ -24,6 +24,7 @@ from app.models.order import Conversation, ConversationState, Invoice, WebhookEv
 from app.models.tenant import Tenant, User, UserRole
 from app.schemas.ai import AIExtractionResult, CustomerIntent, ExtractedLineItem
 from app.services.ai_orchestrator import AI_FAILURE_REPLY, process_ready_webhook_event
+from app.services.bot_text import t
 from app.services.embedding_service import (
     EMBED_CHUNK_SIZE,
     EMBED_CONTENT_JOB,
@@ -342,6 +343,39 @@ async def test_final_ai_failure_marks_event_failed_and_replies_to_customer(
     assert status == "ai_failed"
     assert [m["text"]["body"] for m in wa.sent] == [AI_FAILURE_REPLY]  # type: ignore[index]
     assert wa.sent[0]["to"] == phone
+
+
+@pytest.mark.parametrize(
+    ("chosen", "expected"), [(None, "hi"), ("en", "en")], ids=["detected", "chose-english"]
+)
+async def test_ai_failure_reply_follows_a_hindi_message(
+    db_session: AsyncSession, tmp_path: Path, chosen: str | None, expected: str
+) -> None:
+    tenant, customer = await _seed_wa_customer(db_session, f"ai-hindi-{expected}")
+    if chosen:
+        customer.reply_language, customer.reply_language_source = chosen, "customer"
+    phone, customer_id = customer.whatsapp_phone, customer.id
+    event = _text_event(tenant, f"wamid.AI_HI_{expected}", phone,
+                        body="\u0918\u0940 \u0926\u094b \u0921\u093f\u092c\u094d\u092c\u0947")
+    db_session.add(event)
+    await db_session.commit()
+    wa = RecordingWhatsApp()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wa.handler)) as http:
+        with pytest.raises(AIProviderError):
+            await process_ready_webhook_event(
+                db_session, webhook_event_id=event.id, stt_provider=StubSTT(),
+                extraction_provider=FailingExtractor(AIProviderError("Gemini down", 500)),
+                storage=LocalMediaStorage(tmp_path), wa_client=wa.client(http),
+                final_attempt=True,
+            )
+
+    assert [m["text"]["body"] for m in wa.sent] == [t("ai_failure", expected)]  # type: ignore[index]
+    saved = (await db_session.execute(
+        select(Customer).where(Customer.id == customer_id)
+        .execution_options(populate_existing=True)
+    )).scalar_one()
+    assert saved.reply_language == expected  # a choice made by the customer is kept
 
 
 async def test_embedding_failure_while_pricing_is_handled_and_keeps_no_partial_draft(
