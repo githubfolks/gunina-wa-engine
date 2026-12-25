@@ -62,6 +62,8 @@ async def send_order_update(
     result, reason = "skipped", ""
     if customer.wa_opted_out_at is not None:
         reason = "Customer opted out of WhatsApp updates (replied STOP)"
+    elif not customer.whatsapp_phone:
+        reason = "Customer has no WhatsApp number (it moved to a new ledger in Tally)"
     elif wa_client is None or not tenant.wa_phone_number_id or not tenant.wa_access_token_enc:
         reason = "WhatsApp is not configured for this tenant"
     else:

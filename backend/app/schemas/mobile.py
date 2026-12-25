@@ -20,7 +20,7 @@ class CustomerLedgerRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    whatsapp_phone: str
+    whatsapp_phone: str | None  # None: released to a new ledger after a Tally deletion
     name: str
     tally_ledger_name: str | None
     credit_limit: Decimal

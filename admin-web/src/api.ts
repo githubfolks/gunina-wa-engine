@@ -161,7 +161,8 @@ export interface TaskRead {
 }
 export interface CustomerRead {
   id: string;
-  whatsapp_phone: string;
+  // null: the ledger was deleted in Tally and a new ledger took its mobile number
+  whatsapp_phone: string | null;
   name: string;
   tally_ledger_name: string | null;
   credit_limit: string;
