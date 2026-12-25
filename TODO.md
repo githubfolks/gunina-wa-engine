@@ -102,7 +102,11 @@ The steps below are put in order in [docs/GO_LIVE.md](docs/GO_LIVE.md);
       synced before the agent update get lines on the next sync within the lookback window.
 - [ ] **Bill copy details:** distributor address and GSTIN, customer GSTIN and HSN codes
       (not synced today), and a Unicode font for Devanagari item names (shown as "?").
-- [ ] **Deleted items and customers in Tally:** deactivate them in Gunina.
+- [x] **Deleted items and customers in Tally** are deactivated at the next sync (and come
+      back if restored); the bot treats an inactive customer as unregistered. A list that would
+      remove more than half of them changes nothing (wrong company open).
+- [ ] **A new ledger reusing a deleted ledger's mobile** isn't synced while the old,
+      inactive customer holds the number (the sync log names both). Let staff release it.
 - [ ] **Partial and cancelled invoices:** adjust credit exposure instead of treating one invoice
       as covering the whole order for good.
 - [ ] **Hinglish order-update template.** Updates sent after the 24h window use the tenant's

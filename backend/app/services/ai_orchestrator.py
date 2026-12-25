@@ -413,6 +413,7 @@ async def process_ready_webhook_event(
             .where(
                 Customer.tenant_id == tenant.id,
                 Customer.whatsapp_phone == normalize_phone(event.sender_phone),
+                Customer.is_active.is_(True),  # removed from Tally: treated as unregistered
             )
             .execution_options(populate_existing=True)
         )
@@ -705,6 +706,7 @@ async def fail_event(
             .where(
                 Customer.tenant_id == tenant.id,
                 Customer.whatsapp_phone == normalize_phone(event.sender_phone),
+                Customer.is_active.is_(True),  # removed from Tally: treated as unregistered
             )
             .execution_options(populate_existing=True)
         )

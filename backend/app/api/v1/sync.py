@@ -8,7 +8,9 @@ from app.core.database import get_db
 from app.models.tenant import SyncAgent
 from app.schemas.sync import (
     InboundCatalogBatchRequest,
+    InboundCatalogCompleteRequest,
     InboundCustomerBatchRequest,
+    InboundCustomersCompleteRequest,
     InboundInvoiceBatchRequest,
     InboundSyncSummary,
     OutboundOrderAckRequest,
@@ -21,6 +23,8 @@ from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.queue import JobEnqueuer, get_job_enqueuer
 from app.services.sync_service import (
     ack_outbound_order,
+    deactivate_missing_catalog,
+    deactivate_missing_customers,
     fetch_queued_outbound_orders,
     sync_inbound_catalog,
     sync_inbound_customers,
@@ -62,6 +66,28 @@ async def inbound_customers(
     db: AsyncSession = Depends(get_db),
 ) -> InboundSyncSummary:
     return await sync_inbound_customers(db, agent=agent, customers=payload.customers)
+
+
+@router.post("/inbound/catalog/complete", response_model=InboundSyncSummary)
+async def inbound_catalog_complete(
+    payload: InboundCatalogCompleteRequest,
+    agent: SyncAgent = Depends(get_current_sync_agent),
+    db: AsyncSession = Depends(get_db),
+) -> InboundSyncSummary:
+    """Every SKU in Tally now: active items not listed are deactivated (processed = count)."""
+    return await deactivate_missing_catalog(db, agent=agent, skus=payload.skus)
+
+
+@router.post("/inbound/customers/complete", response_model=InboundSyncSummary)
+async def inbound_customers_complete(
+    payload: InboundCustomersCompleteRequest,
+    agent: SyncAgent = Depends(get_current_sync_agent),
+    db: AsyncSession = Depends(get_db),
+) -> InboundSyncSummary:
+    """Every debtor ledger in Tally now: active customers not listed are deactivated."""
+    return await deactivate_missing_customers(
+        db, agent=agent, guids=payload.tally_ledger_guids, phones=payload.whatsapp_phones
+    )
 
 
 @router.post("/inbound/invoices", response_model=InboundSyncSummary)

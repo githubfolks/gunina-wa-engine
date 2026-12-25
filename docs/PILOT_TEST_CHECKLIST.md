@@ -32,6 +32,7 @@ or **[real WhatsApp]** need the live service and only pass once run against it.
 | [ ] | Order an item whose name contains `&` or Hindi text. | Matched, and the name shows correctly in the summary. | |
 | [ ] | Open **Customers**. | Sundry Debtors with a mobile number are listed with credit limit and balance; ledgers without a number are skipped. | |
 | [ ] | **[real Tally]** Change an item's selling rate in Tally, wait one cycle. | The next price answer and order summary use the new rate. | |
+| [ ] | Delete (or with fake Tally, remove from `stock_items.xml`) one item and one customer ledger, wait one cycle. | The item can't be ordered; the customer shows **Not in Tally** under **Customers** and the bot answers that number as unregistered. Restoring both brings them back next cycle. | |
 | [ ] | Stop the agent for longer than the stale-agent alert time (15 min by default). | Admins get a "sync agent offline" alert; the console overview flags the agent. Restarting clears it. | |
 
 ## 2. WhatsApp basics

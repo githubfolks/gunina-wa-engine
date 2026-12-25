@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { api, type CustomerRead } from "../api.ts";
-import { Card, Empty, ErrorAlert, Loading, PageHead, useAction, useLoad } from "../components/ui.tsx";
+import { Badge, Card, Empty, ErrorAlert, Loading, PageHead, useAction, useLoad } from "../components/ui.tsx";
 import { formatMoney, timeAgo } from "../lib.ts";
 
 const LANGUAGE_NAMES = { en: "English", hi: "Hinglish" } as const;
@@ -68,7 +68,17 @@ export function CustomersPage() {
                 {shown.map((c) => (
                   <tr key={c.id}>
                     <td>
-                      <div className="cell-main">{c.name}</div>
+                      <div className="cell-main">
+                        {c.name}
+                        {!c.is_active && (
+                          <span
+                            style={{ marginLeft: 8 }}
+                            title="This ledger is no longer in Tally's Sundry Debtors, so the WhatsApp bot treats the number as unregistered. It comes back if the ledger is restored."
+                          >
+                            <Badge tone="neutral">Not in Tally</Badge>
+                          </span>
+                        )}
+                      </div>
                       <div className="cell-sub">
                         {!c.tally_ledger_name
                           ? "Not linked to Tally · "

@@ -87,6 +87,8 @@ class FakeCloud:
         self.ack_status = 200
         self.pushed: list[str] = []
         self.invoice_batches: list[list[dict[str, Any]]] = []
+        self.complete_lists: dict[str, dict[str, Any]] = {}
+        self.fail_customers = False
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         if not self.up:
@@ -94,13 +96,21 @@ class FakeCloud:
         path = req.url.path
         if path.endswith("/sync/heartbeat"):
             return httpx.Response(200, json={})
+        if path.endswith("/complete"):
+            kind = path.split("/")[-2]
+            self.pushed.append(f"{kind}/complete")
+            self.complete_lists[kind] = json.loads(req.content)
+            return httpx.Response(200, json={"processed": 2, "failed": 0})
         if path.endswith("/sync/inbound/catalog"):
             items = json.loads(req.content)["items"]
             if self.reject_catalog or len(items) > CLOUD_MAX_ROWS:
                 return httpx.Response(422, json={"detail": "validation error"})
             self.catalog_batch_sizes.append(len(items))
+            self.pushed.append("catalog")
             return httpx.Response(200, json={"processed": len(items), "failed": 0})
         if path.endswith("/sync/inbound/customers"):
+            if self.fail_customers:
+                return httpx.Response(503, text="busy")
             self.pushed.append("customers")
             return httpx.Response(200, json={"processed": 1, "failed": 0})
         if path.endswith("/sync/inbound/invoices"):
@@ -144,7 +154,7 @@ async def test_large_exports_are_chunked_and_unsent_snapshots_are_replaced(
     cloud.up = False
     await _cycle(tally, cloud, queue)
     await _cycle(tally, cloud, queue)
-    batches = queue.list_inbound_batches()
+    batches = [b for b in queue.list_inbound_batches() if b[1] == "catalog"]
     assert len(batches) == 3  # 1200 items in chunks of 500
     assert all(len(p["items"]) <= INBOUND_CHUNK_SIZE for _, _, p in batches)
 
@@ -248,3 +258,57 @@ async def test_transient_ack_failure_is_retried(tmp_path: Path) -> None:
     report = await _cycle(tally, cloud, queue)
     assert report.outbound_acked == 1
     assert tally.sales_order_writes == 1
+
+
+DEBTORS = (
+    "<ENVELOPE><BODY><DATA><COLLECTION>"
+    '<LEDGER NAME="Sharma"><GUID>g1</GUID><LEDGERMOBILE>98111 00001</LEDGERMOBILE></LEDGER>'
+    '<LEDGER NAME="No Guid"><LEDGERMOBILE>98111 00002</LEDGERMOBILE></LEDGER>'
+    '<LEDGER NAME="No Phone"><GUID>g3</GUID></LEDGER>'
+    "</COLLECTION></DATA></BODY></ENVELOPE>"
+)
+
+
+async def test_complete_lists_follow_the_rows_so_the_cloud_can_drop_deleted_ones(
+    tmp_path: Path,
+) -> None:
+    tally, cloud = FakeTally(stock_count=1200), FakeCloud()
+    tally.debtors_xml = DEBTORS
+    queue = OfflineQueueStore(tmp_path / "q.sqlite3")
+
+    report = await _cycle(tally, cloud, queue)
+    assert cloud.pushed == [
+        "catalog", "catalog", "catalog", "catalog/complete", "customers", "customers/complete",
+    ]  # invoices cover a date window, so they never send a complete list
+    assert cloud.complete_lists["catalog"]["skus"] == [f"SKU-{i}" for i in range(1200)]
+    assert cloud.complete_lists["customers"] == {
+        "tally_ledger_guids": ["g1"], "whatsapp_phones": ["9811100001", "9811100002"],
+    }
+    assert report.inbound_deactivated == 4  # the fake cloud reports 2 per list
+    assert queue.list_inbound_batches() == []
+
+
+async def test_complete_list_waits_for_its_rows_and_only_the_latest_is_kept(
+    tmp_path: Path,
+) -> None:
+    tally, cloud = FakeTally(stock_count=2), FakeCloud()
+    tally.debtors_xml = DEBTORS
+    queue = OfflineQueueStore(tmp_path / "q.sqlite3")
+
+    cloud.fail_customers = True  # rows not accepted: their list must not go ahead of them
+    await _cycle(tally, cloud, queue)
+    await _cycle(tally, cloud, queue)
+    assert "customers/complete" not in cloud.pushed
+    queued = [t for _, t, _ in queue.list_inbound_batches()]
+    assert queued.count("customers_complete") == 1
+
+    cloud.fail_customers = False
+    await _cycle(tally, cloud, queue)
+    assert cloud.pushed[-2:] == ["customers", "customers/complete"]
+
+
+async def test_an_empty_export_sends_no_complete_list(tmp_path: Path) -> None:
+    tally, cloud = FakeTally(stock_count=0), FakeCloud()
+    queue = OfflineQueueStore(tmp_path / "q.sqlite3")
+    await _cycle(tally, cloud, queue)
+    assert cloud.complete_lists == {}

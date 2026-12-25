@@ -209,7 +209,7 @@ async def check_tenant(
         CatalogItem.tenant_id == tenant.id, CatalogItem.is_active.is_(True)
     ))).scalar_one()
     customers = (await db.execute(select(func.count()).select_from(Customer).where(
-        Customer.tenant_id == tenant.id
+        Customer.tenant_id == tenant.id, Customer.is_active.is_(True)
     ))).scalar_one()
     out.append(_ok(area, f"{items} catalog items") if items
                else _fail(area, "catalog is empty: let the sync agent read Tally first"))

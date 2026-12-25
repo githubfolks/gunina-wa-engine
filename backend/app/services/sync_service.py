@@ -190,6 +190,7 @@ async def sync_inbound_customers(
         customer.credit_limit = cust.credit_limit
         customer.ledger_balance = cust.ledger_balance
         customer.last_synced_at = now
+        customer.is_active = True  # back in Tally after being removed
         await db.flush()  # later rows in this batch must see this one
         processed += 1
 
@@ -209,6 +210,110 @@ async def sync_inbound_customers(
     )
     await db.commit()
     return InboundSyncSummary(processed=processed, failed=failed, errors=errors)
+
+
+# A complete list that would deactivate more than this share of the active rows (and more
+# than MASS_DEACTIVATION_MIN of them) is refused: a wrong or half-loaded company in Tally
+# looks like everything was deleted.
+MASS_DEACTIVATION_SHARE = 0.5
+MASS_DEACTIVATION_MIN = 10
+AUDIT_NAMES_LIMIT = 50
+
+
+async def _deactivate_missing(
+    db: AsyncSession,
+    *,
+    agent: SyncAgent,
+    model: type[CatalogItem] | type[Customer],
+    active_count: int,
+    missing: dict[uuid.UUID, str],
+) -> InboundSyncSummary:
+    """Deactivate the ``missing`` rows (id -> name) of ``model`` unless that is so many of the
+    ``active_count`` active rows that Tally's list is more likely incomplete."""
+    kind = "catalog items" if model is CatalogItem else "customers"
+    missing_ids = list(missing)
+    started = datetime.now(UTC)
+    if not missing_ids:
+        return InboundSyncSummary(processed=0, failed=0)
+    if (
+        len(missing_ids) > MASS_DEACTIVATION_MIN
+        and len(missing_ids) > active_count * MASS_DEACTIVATION_SHARE
+    ):
+        error = (
+            f"Not deactivating {len(missing_ids)} of {active_count} active {kind}: Tally's list "
+            "looks incomplete (is the right company open?). Nothing was changed."
+        )
+        db.add(SyncLog(
+            tenant_id=agent.tenant_id, agent_id=agent.id,
+            direction=SyncDirection.INBOUND.value, records_processed=0,
+            records_failed=len(missing_ids), status="failed", error_summary=error,
+            started_at=started, finished_at=datetime.now(UTC),
+        ))
+        await db.commit()
+        return InboundSyncSummary(processed=0, failed=len(missing_ids), errors=[error])
+
+    await db.execute(
+        update(model)
+        .where(model.tenant_id == agent.tenant_id, model.id.in_(missing_ids))
+        .values(is_active=False, updated_at=datetime.now(UTC))
+    )
+    removed = sorted(missing.values())
+    db.add(AuditLog(
+        tenant_id=agent.tenant_id, actor_type="sync_agent", actor_id=str(agent.id),
+        action="catalog.items_deactivated" if model is CatalogItem else "customers.deactivated",
+        entity_type="catalog_item" if model is CatalogItem else "customer",
+        entity_id=str(agent.tenant_id),
+        after_state={"count": len(removed), "names": removed[:AUDIT_NAMES_LIMIT],
+                     "reason": "no longer in Tally"},
+    ))
+    db.add(SyncLog(
+        tenant_id=agent.tenant_id, agent_id=agent.id, direction=SyncDirection.INBOUND.value,
+        records_processed=len(missing_ids), records_failed=0, status="success",
+        error_summary=None, started_at=started, finished_at=datetime.now(UTC),
+    ))
+    await db.commit()
+    return InboundSyncSummary(processed=len(missing_ids), failed=0)
+
+
+async def deactivate_missing_catalog(
+    db: AsyncSession, *, agent: SyncAgent, skus: list[str]
+) -> InboundSyncSummary:
+    """Deactivate active catalog items whose SKU isn't in Tally's complete list."""
+    in_tally = {s.strip() for s in skus}
+    active = list((await db.execute(
+        select(CatalogItem.id, CatalogItem.sku, CatalogItem.tally_item_name).where(
+            CatalogItem.tenant_id == agent.tenant_id, CatalogItem.is_active.is_(True)
+        )
+    )).all())
+    missing = {row.id: row.tally_item_name for row in active if row.sku not in in_tally}
+    return await _deactivate_missing(
+        db, agent=agent, model=CatalogItem, active_count=len(active), missing=missing
+    )
+
+
+async def deactivate_missing_customers(
+    db: AsyncSession, *, agent: SyncAgent, guids: list[str], phones: list[str]
+) -> InboundSyncSummary:
+    """Deactivate active customers whose ledger isn't in Tally's complete list: matched by
+    ledger GUID, or by phone for customers saved without one."""
+    in_tally_guids = {g.strip() for g in guids if g.strip()}
+    in_tally_phones = {normalize_phone(p) for p in phones}
+    active = list((await db.execute(
+        select(Customer.id, Customer.tally_ledger_guid, Customer.whatsapp_phone, Customer.name)
+        .where(Customer.tenant_id == agent.tenant_id, Customer.is_active.is_(True))
+    )).all())
+    missing = {
+        row.id: row.name
+        for row in active
+        if (
+            row.tally_ledger_guid not in in_tally_guids
+            if row.tally_ledger_guid
+            else row.whatsapp_phone not in in_tally_phones
+        )
+    }
+    return await _deactivate_missing(
+        db, agent=agent, model=Customer, active_count=len(active), missing=missing
+    )
 
 
 _UNSAFE_KEY_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
