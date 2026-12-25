@@ -2,18 +2,32 @@
 
 What is left before a first pilot client can go live. External accounts and keys are tracked
 in [docs/INTEGRATIONS_TODO.md](docs/INTEGRATIONS_TODO.md); this list is the product and code
-work. Status as of the `feat/mvp-pilot-readiness` branch (2026-12-23).
+work. Status as of `main` on 2026-12-25.
 
 ## P0: blockers for the pilot
 
-- [ ] **Merge the PR stack (#1 → #5) into `main`.** `main` still has the critical order,
-      sync and authorization bugs fixed in #1.
+- [x] **Merge the PR stack (#1 → #6) into `main`.** Done 2026-12-24: the order, sync and
+      authorization fixes and the MVP pilot work are on `main`.
 - [x] **Tenant onboarding command.** `python -m app.cli create-tenant` creates the tenant and
       its first admin (password prompted, or generated and shown once) and prints next steps.
 - [ ] **Live Tally test** at the pilot client: Sales Order import (GST, godown, units) and the
-      sales invoice export (date range and filter are only tested with sample XML).
+      sales invoice export (date range and filter are only tested with sample XML). Before
+      that, run `sync-agent/devtools/tally_capture.py` against an Educational mode TallyPrime
+      to check the export formats, and replay the captures with the fake Tally.
 - [ ] **Live WhatsApp test** with a real phone: text, voice note, image, CONFIRM / CANCEL,
-      credit approval, fulfilment updates, and the template path after 24h.
+      credit approval, fulfilment updates, and the template path after 24h. Run the flows
+      through the WhatsApp simulator first; what it can't check is how messages look on a
+      phone, Meta's delivery, and the template path.
+- [x] **Test without Tally or Meta.** `sync-agent/devtools/fake_tally.py` stands in for
+      TallyPrime on port 9000: exports from sample or captured XML, Sales Order imports
+      checked against the masters, invoicing against stored orders, and failure modes (reject,
+      lost response, slow, company not open). `tally_capture.py` saves a real Tally's replies
+      for it to replay. `backend/devtools/wa_sim.py` chats with the bot from a terminal: signed
+      webhooks in, a Graph API stub for the replies. The AI services are still real (Gemini and
+      Sarvam keys needed for orders and voice notes).
+- [ ] **Run the pilot test checklist** ([docs/PILOT_TEST_CHECKLIST.md](docs/PILOT_TEST_CHECKLIST.md))
+      against the fake Tally and the simulator, then the **[real Tally]** and
+      **[real WhatsApp]** checks on the live services. Record the run in its sign-off table.
 - [ ] **Mobile app builds.** Done: `eas.json` (preview APK + production profiles), bundle IDs
       from env. Still to do: create the EAS project, set `EXPO_PUBLIC_EAS_PROJECT_ID` and the
       real API URLs in `eas.json`, upload FCM and APNs keys, distribute to pilot staff.
