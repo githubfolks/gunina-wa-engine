@@ -38,3 +38,7 @@ storage/
 # Mobile push credentials (per client, from Firebase / Apple)
 google-services.json
 GoogleService-Info.plist
+
+# Sync agent dev tools (fake Tally state, captures of real Tally data)
+fake_tally_state.json
+sync-agent/captured/
