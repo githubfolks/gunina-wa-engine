@@ -59,6 +59,36 @@ Set `--api` to where the API listens (Docker publishes it on `API_PORT`, for exa
   bot: I couldn't find any orders from your number in the last 30 days. ...
 ```
 
+## In the browser
+
+Add `--web` to chat in a browser instead of the terminal (`--phone` becomes optional):
+
+```bash
+uv run python -m devtools.wa_sim --web --tenant <slug> --app-secret <app secret> \
+  --api http://127.0.0.1:8000 --phone 919000000001
+```
+
+Then open http://127.0.0.1:9200/. The page looks like a phone chat:
+
+- Type in the box and press Enter to send as the customer. Change the number at the top to chat
+  as someone else (numbers used before are suggested).
+- Reply buttons show under the bot's message; a menu opens as a sheet. Tap to send the reply.
+  Buttons on older messages still work, for testing "That button is from an earlier order summary".
+- **+** attaches a voice note, photo or document; for a photo or document, the text box becomes
+  the caption.
+- Bill PDFs show as cards that open the file; order-update templates show their name and
+  parameters.
+- Each message you send shows whether the backend accepted it. Refusals are explained (wrong app
+  secret, unknown tenant, phone number ID mismatch), and "typing…" turns into a hint if no reply
+  comes within 45 seconds.
+- **⋮** delivers the last message again (a Meta retry: it should show "duplicate") or clears
+  the chat on the page only.
+
+The page and the Graph API stub share one port, so the backend setup is the same as for the
+terminal. With Docker, run with `--host 0.0.0.0 --public-url http://host.docker.internal:9200`
+and still open http://127.0.0.1:9200/. Anyone who can reach that port can message the bot as
+any customer, so keep the default `--host 127.0.0.1` outside Docker.
+
 ## Commands
 
 | Command | Does |
