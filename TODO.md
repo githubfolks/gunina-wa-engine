@@ -22,12 +22,17 @@ work. Status as of `main` on 2026-12-25.
       TallyPrime on port 9000: exports from sample or captured XML, Sales Order imports
       checked against the masters, invoicing against stored orders, and failure modes (reject,
       lost response, slow, company not open). `tally_capture.py` saves a real Tally's replies
-      for it to replay. `backend/devtools/wa_sim.py` chats with the bot from a terminal: signed
-      webhooks in, a Graph API stub for the replies. The AI services are still real (Gemini and
-      Sarvam keys needed for orders and voice notes).
-- [ ] **Run the pilot test checklist** ([docs/PILOT_TEST_CHECKLIST.md](docs/PILOT_TEST_CHECKLIST.md))
-      against the fake Tally and the simulator, then the **[real Tally]** and
-      **[real WhatsApp]** checks on the live services. Record the run in its sign-off table.
+      for it to replay. `backend/devtools/wa_sim.py` chats with the bot from a terminal or a
+      browser chat page (`--web`): signed webhooks in, a Graph API stub for the replies. It also
+      runs in the Docker stack (`docker compose --profile sim up -d`). The AI services are still
+      real (Gemini and Sarvam keys needed for orders and voice notes).
+- [ ] **Run the pilot test checklist** ([docs/PILOT_TEST_CHECKLIST.md](docs/PILOT_TEST_CHECKLIST.md)).
+      Done against the fake Tally and the simulator on 2026-12-25
+      ([report](docs/pilot-test-runs/2026-12-25-simulator.md)): 60 pass, 0 fail, 19 blocked
+      without Gemini / Sarvam keys. Both findings are fixed: typed CONFIRM / CANCEL no longer
+      need the AI, and the apology when the AI fails follows a Hindi message. Still to do: the
+      AI checks with real keys, then the **[real Tally]** and **[real WhatsApp]** checks on the
+      live services, and the sign-off table.
 - [ ] **Mobile app builds.** Done: `eas.json` (preview APK + production profiles), bundle IDs
       from env. Still to do: create the EAS project, set `EXPO_PUBLIC_EAS_PROJECT_ID` and the
       real API URLs in `eas.json`, upload FCM and APNs keys, distribute to pilot staff.
@@ -56,7 +61,7 @@ work. Status as of `main` on 2026-12-25.
 - [x] **Buttons and welcome menu.** Order summaries carry Confirm / Edit / Cancel buttons tied
       to that draft (a stale or repeated tap never places an order); "hi", "menu" etc. and
       unclear messages open a menu: Place an order, Repeat last order, My orders, Talk to our
-      team. Taps are handled without the AI; typed CONFIRM / CANCEL still work.
+      team. Taps and typed CONFIRM / CANCEL are handled without the AI.
 - [x] **Edit a draft in place.** "Ghee 5 kar do", "oil hatao", "2 aur sugar" (typed or a
       voice note) change just those lines and re-price from Tally; a change that can't be
       applied leaves the draft as it was. A complete new list still replaces the draft.
