@@ -24,18 +24,83 @@ type Route = {
   path: string;
   label: string;
   section: "Operations" | "Setup";
+  icon: ReactNode;
   adminOnly?: boolean;
   render: () => ReactNode;
 };
 
+function NavIcon({ d }: { d: string }) {
+  return (
+    <svg
+      className="nav-icon"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={d} />
+    </svg>
+  );
+}
+
 const ROUTES: Route[] = [
-  { path: "overview", label: "Overview", section: "Operations", render: () => <OverviewPage /> },
-  { path: "approvals", label: "Approvals", section: "Operations", render: () => <ApprovalsPage /> },
-  { path: "orders", label: "Orders", section: "Operations", render: () => <OrdersPage /> },
-  { path: "customers", label: "Customers", section: "Operations", render: () => <CustomersPage /> },
-  { path: "users", label: "Users", section: "Setup", adminOnly: true, render: () => <UsersPage /> },
-  { path: "whatsapp", label: "WhatsApp", section: "Setup", adminOnly: true, render: () => <WhatsAppPage /> },
-  { path: "tally", label: "Tally sync", section: "Setup", adminOnly: true, render: () => <TallyPage /> },
+  {
+    path: "overview",
+    label: "Overview",
+    section: "Operations",
+    icon: <NavIcon d="M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z" />,
+    render: () => <OverviewPage />,
+  },
+  {
+    path: "approvals",
+    label: "Approvals",
+    section: "Operations",
+    icon: <NavIcon d="M9 11l3 3L22 4M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11" />,
+    render: () => <ApprovalsPage />,
+  },
+  {
+    path: "orders",
+    label: "Orders",
+    section: "Operations",
+    icon: <NavIcon d="M6 2L3 6v14a2 2 0 002 2h14a2 2 0 002-2V6l-3-4zM3 6h18M16 10a4 4 0 01-8 0" />,
+    render: () => <OrdersPage />,
+  },
+  {
+    path: "customers",
+    label: "Customers",
+    section: "Operations",
+    icon: <NavIcon d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2M9 11a4 4 0 100-8 4 4 0 000 8zM23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75" />,
+    render: () => <CustomersPage />,
+  },
+  {
+    path: "users",
+    label: "Users",
+    section: "Setup",
+    adminOnly: true,
+    icon: <NavIcon d="M12 12a4 4 0 100-8 4 4 0 000 8zM20 21a8 8 0 10-16 0" />,
+    render: () => <UsersPage />,
+  },
+  {
+    path: "whatsapp",
+    label: "WhatsApp",
+    section: "Setup",
+    adminOnly: true,
+    icon: <NavIcon d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z" />,
+    render: () => <WhatsAppPage />,
+  },
+  {
+    path: "tally",
+    label: "Tally sync",
+    section: "Setup",
+    adminOnly: true,
+    icon: <NavIcon d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15" />,
+    render: () => <TallyPage />,
+  },
 ];
 
 function useHashRoute(): string {
@@ -120,14 +185,13 @@ function Shell() {
           <div className="brand-mark">G</div>
           <div>
             <div className="brand-name">Gunina</div>
-            <div className="brand-sub">Admin console</div>
           </div>
         </div>
         {(["Operations", "Setup"] as const).map((section) => {
           const items = routes.filter((r) => r.section === section);
           if (!items.length) return null;
           return (
-            <div key={section}>
+            <div key={section} className="nav-group">
               <div className="nav-section">{section}</div>
               {items.map((r) => (
                 <a
@@ -135,7 +199,8 @@ function Shell() {
                   href={`#/${r.path}`}
                   className={`nav-link${r.path === current.path ? " active" : ""}`}
                 >
-                  {r.label}
+                  {r.icon}
+                  <span>{r.label}</span>
                 </a>
               ))}
             </div>
@@ -144,17 +209,31 @@ function Shell() {
         <div className="sidebar-foot">
           <div className="user-chip">
             <div className="avatar">{initials}</div>
-            <div>
+            <div className="user-meta">
               <div className="cell-main">{user.full_name}</div>
               <div className="cell-sub">{ROLE_LABELS[user.role] ?? user.role}</div>
             </div>
           </div>
-          <button className="btn ghost sm" onClick={() => void signOut()}>
+          <button className="btn ghost sm signout-btn" onClick={() => void signOut()}>
             Sign out
           </button>
         </div>
       </aside>
-      <main className="main">{current.render()}</main>
+      <div className="content-area">
+        <header className="topbar">
+          <div className="breadcrumbs">
+            <span className="crumb-muted">Gunina</span>
+            <span className="crumb-sep">&rsaquo;</span>
+            <span className="crumb-muted">{current.section}</span>
+            <span className="crumb-sep">&rsaquo;</span>
+            <span className="crumb-current">{current.label}</span>
+          </div>
+          <div className="topbar-actions">
+            <span className="topbar-role">{ROLE_LABELS[user.role] ?? user.role}</span>
+          </div>
+        </header>
+        <main className="main">{current.render()}</main>
+      </div>
     </div>
   );
 }
