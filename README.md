@@ -21,6 +21,7 @@ psql -d gunina_wa_dev -c "CREATE EXTENSION IF NOT EXISTS vector;"
 psql -d gunina_wa_test -c "CREATE EXTENSION IF NOT EXISTS vector;"
 cd backend && uv sync && uv run alembic upgrade head
 uv run ruff check app tests && uv run pytest -v
+# No Meta account? Chat with the bot from a terminal: see backend/devtools/README.md
 
 # 2. Windows Sync Agent
 cd ../sync-agent && uv sync
