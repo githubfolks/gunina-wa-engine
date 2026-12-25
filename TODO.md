@@ -90,18 +90,23 @@ The steps below are put in order in [docs/GO_LIVE.md](docs/GO_LIVE.md);
       Access, can a customer's Windows service on the hosted machine reach TallyPrime's HTTP
       port 9000? If yes, the agent works unchanged. Tally on a hosting provider's Windows
       server already works if the agent can be installed there (see the setup guide's
-      "Tally in the cloud" section).
+      "Tally in the cloud" section). If not, also ask whether Tally can expose port 9000
+      through an authenticated tunnel, for the Tally gateway (docs/TALLY_GATEWAY.md).
 
 ## P2: after the MVP
 
-- [ ] **Cloud media storage** (S3 / GCS) behind `MediaStorage`, needed for more than one API or
-      worker server.
+- [x] **Cloud media storage.** `MEDIA_STORAGE_BACKEND=s3` keeps media in an S3-compatible bucket
+      (AWS S3, Cloudflare R2, Google Cloud Storage with HMAC keys, MinIO), signed with AWS
+      SigV4 and no SDK; `preflight` writes and reads a test file. Checked against a real
+      S3-compatible server. Needed for more than one API or worker server.
 - [x] **Invoice PDFs.** The sync agent now sends each bill's item and charge lines; the cloud
       generates a "bill copy" PDF from them (marked as not the tax invoice, total = Tally's)
       for WhatsApp and the app. An uploaded PDF (`pdf_base64`) still takes priority. Bills
       synced before the agent update get lines on the next sync within the lookback window.
-- [ ] **Bill copy details:** distributor address and GSTIN, customer GSTIN and HSN codes
-      (not synced today), and a Unicode font for Devanagari item names (shown as "?").
+- [x] **Bill copy details.** The distributor's address and GSTIN (console, *Tally sync*), the
+      customer's GSTIN and address and each item's HSN code (synced from Tally; the bill's
+      own GSTIN and HSN win), in Noto Sans with Devanagari shaped by HarfBuzz. The Tally
+      fields are only tested with sample XML: check a few copies against Tally at go-live.
 - [x] **Deleted items and customers in Tally** are deactivated at the next sync (and come
       back if restored); the bot treats an inactive customer as unregistered. A list that would
       remove more than half of them changes nothing (wrong company open).
@@ -111,17 +116,19 @@ The steps below are put in order in [docs/GO_LIVE.md](docs/GO_LIVE.md);
 - [x] **Partial and cancelled invoices.** An order counts toward credit exposure for what is
       still unbilled (per item, by quantity); an invoice cancelled or deleted in Tally within
       the agent's look-back window is marked cancelled and its order counts again.
-- [ ] **Hinglish order-update template.** Updates sent after the 24h window use the tenant's
-      one approved template and its language. A Hinglish customer still gets the English
-      template; register a Hinglish template with Meta and pick it per customer.
-- [ ] **Editable bot replies per tenant.** All texts are in `backend/app/services/bot_text.py`
-      (English and Hinglish); a tenant can't change them yet.
-- [ ] **Customer self-registration** for WhatsApp numbers not yet in Tally (today they are
-      turned away).
-- [ ] **Push receipts:** remove dead Expo device tokens.
-- [ ] **Remote connection for TallyPrime Cloud Access** (only if a client needs it and Tally
-      confirms the agent can't run there): point the agent at a tunnel to TallyPrime's port 9000
-      (`TALLY_XML_URL` already accepts any URL; the agent would also need to send a credential),
-      with a gateway in front that authenticates the agent, allows only the requests it sends (exports, Sales Order import) and blocks other
-      writes and embedded TDL, following Tally's tunnel and WebSocket integration guidance.
-      Several days of work plus a security review.
+- [x] **Hinglish order-update template.** An optional second template (console, *WhatsApp*) is
+      sent to Hinglish customers after the 24h window, with the status in Hinglish. It still
+      has to be registered with Meta ([guide](docs/WHATSAPP_ORDER_UPDATE_TEMPLATE.md)).
+- [x] **Editable bot replies per tenant.** Console *Bot replies*: any message in English or
+      Hinglish, checked for its placeholders and WhatsApp's length limits; reset to default.
+- [x] **Customer self-registration.** An unknown number is asked for its shop name, city and
+      GSTIN; managers get a task and push, create the ledger in Tally (the next sync links it
+      and the shop is told) or decline it in the console. Customers are still only created in
+      Tally.
+- [x] **Push receipts.** Expo tickets are kept for 15 minutes to a day; a worker job reads their
+      receipts and removes device tokens reported as no longer registered.
+- [x] **Remote connection for TallyPrime Cloud Access.** The Tally gateway
+      ([docs/TALLY_GATEWAY.md](docs/TALLY_GATEWAY.md)): the agent sends a per-client token to
+      `https://<domain>/tally/<route>`, and the gateway forwards only the agent's own exports and
+      Sales Order creations to that client's tunnel. Still to do before a client uses it: a
+      tunnel to Tally's port 9000 that Tally confirms, and a security review.

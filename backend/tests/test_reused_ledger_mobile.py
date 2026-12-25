@@ -96,7 +96,8 @@ async def test_a_deleted_ledgers_mobile_moves_to_the_new_ledger(
 
     # A message to the old customer about its order is skipped, with the reason.
     assert await send_order_update(
-        db_session, None, order=order, text_key="update_cancelled", template_status="Cancelled"
+        db_session, None, order=order, text_key="update_cancelled",
+        template_status_key="template_status_cancelled",
     ) == "skipped"
     skipped = (await db_session.execute(
         select(AuditLog).where(AuditLog.action == "customer.order_update_skipped")

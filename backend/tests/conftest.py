@@ -97,7 +97,8 @@ async def db_session(test_database_url: str) -> AsyncGenerator[AsyncSession, Non
     async with session_factory() as session:
         await session.execute(
             text(
-                "TRUNCATE TABLE audit_logs, sync_logs, tasks, order_items, invoices, "
+                "TRUNCATE TABLE push_tickets, registration_requests, audit_logs, sync_logs, "
+                "tasks, order_items, invoices, "
                 "orders, conversations, webhook_events, customers, catalog_items, "
                 "store_policies, sync_agents, refresh_tokens, users, tenants "
                 "RESTART IDENTITY CASCADE"

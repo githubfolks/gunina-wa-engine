@@ -6,13 +6,18 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.tenant import SyncAgent, User, UserRole
-from app.services.push_service import PushProvider
+from app.models.tenant import PushTicket, SyncAgent, User, UserRole
+from app.services.push_service import PushProvider, ReceiptProvider
 
 logger = logging.getLogger(__name__)
+
+# Expo keeps receipts for 24 hours and they are ready about 15 minutes after sending.
+RECEIPT_READY_AFTER = timedelta(minutes=15)
+RECEIPT_GIVE_UP_AFTER = timedelta(hours=24)
+RECEIPT_BATCH = 3000
 
 APPROVER_ROLES = (UserRole.ADMIN.value, UserRole.MANAGER.value)
 
@@ -59,11 +64,10 @@ async def notify_users(
             tokens=tokens, title=title, body=body, data=data
         )
         if result.invalid_tokens:
-            invalid = set(result.invalid_tokens)
-            for user in users:
-                kept = [t for t in (user.fcm_tokens or []) if t not in invalid]
-                if len(kept) != len(user.fcm_tokens or []):
-                    user.fcm_tokens = kept
+            _drop_tokens(users, set(result.invalid_tokens))
+        for token, ticket_id in result.tickets:
+            db.add(PushTicket(tenant_id=tenant_id, ticket_id=ticket_id, token=token))
+        if result.invalid_tokens or result.tickets:
             await db.commit()
         return result.sent
     except Exception as exc:
@@ -72,6 +76,72 @@ async def notify_users(
             extra={"extra_data": {"tenant_id": str(tenant_id), "error": str(exc)}},
         )
         return 0
+
+
+def _drop_tokens(users: Iterable[User], dead: set[str]) -> int:
+    removed = 0
+    for user in users:
+        kept = [t for t in (user.fcm_tokens or []) if t not in dead]
+        if len(kept) != len(user.fcm_tokens or []):
+            removed += len(user.fcm_tokens or []) - len(kept)
+            user.fcm_tokens = kept
+    return removed
+
+
+async def check_push_receipts(
+    db: AsyncSession, provider: ReceiptProvider | None, *, now: datetime | None = None
+) -> int:
+    """Read Expo receipts for tickets older than 15 minutes and remove the device tokens
+    they report as DeviceNotRegistered. Tickets with a receipt (or older than Expo keeps
+    them) are deleted. Returns the number of tokens removed."""
+    if provider is None:
+        return 0
+    now = now or datetime.now(UTC)
+    await db.execute(
+        delete(PushTicket).where(PushTicket.created_at < now - RECEIPT_GIVE_UP_AFTER)
+    )
+    tickets = (await db.execute(
+        select(PushTicket)
+        .where(PushTicket.created_at <= now - RECEIPT_READY_AFTER)
+        .order_by(PushTicket.created_at)
+        .limit(RECEIPT_BATCH)
+    )).scalars().all()
+    if not tickets:
+        await db.commit()
+        return 0
+    receipts = await provider.get_receipts([t.ticket_id for t in tickets])
+    if receipts is None:  # Expo unreachable: try again next run
+        await db.commit()
+        return 0
+
+    dead: dict[uuid.UUID, set[str]] = {}
+    done: list[uuid.UUID] = []
+    for ticket in tickets:
+        receipt = receipts.get(ticket.ticket_id)
+        if receipt is None:
+            continue  # not ready yet
+        done.append(ticket.id)
+        if receipt.get("status") == "error":
+            error = (receipt.get("details") or {}).get("error")
+            if error == "DeviceNotRegistered":
+                dead.setdefault(ticket.tenant_id, set()).add(ticket.token)
+            else:
+                logger.warning("Push receipt error: %s %s", error, receipt.get("message"))
+
+    removed = 0
+    for tenant_id, tokens in dead.items():
+        users = (await db.execute(
+            select(User).where(User.tenant_id == tenant_id)
+        )).scalars().all()
+        removed += _drop_tokens(
+            [u for u in users if set(u.fcm_tokens or []) & tokens], tokens
+        )
+    if done:
+        await db.execute(delete(PushTicket).where(PushTicket.id.in_(done)))
+    await db.commit()
+    if removed:
+        logger.info("Removed %s dead push tokens from receipts", removed)
+    return removed
 
 
 async def notify_credit_approval_needed(

@@ -20,6 +20,7 @@ from app.core.config import Settings
 from app.core.security import decrypt_secret
 from app.models.catalog import CatalogItem, Customer
 from app.models.tenant import SyncAgent, Tenant, User, UserRole
+from app.services.media_storage import MediaStorage, get_media_storage, s3_settings_problems
 
 META_GRAPH_URL = "https://graph.facebook.com"
 # The WhatsApp simulator's default phone number ID (backend/devtools/wa_sim.py).
@@ -101,6 +102,29 @@ def check_settings(settings: Settings, env: dict[str, str] | None = None) -> lis
     if not settings.sentry_dsn:
         out.append(_warn("monitoring", "SENTRY_DSN is not set: errors are only in the logs"))
     return out
+
+
+MEDIA_CHECK_KEY = "preflight/check.txt"  # overwritten by every run, never left behind twice
+
+
+async def check_media(settings: Settings, storage: MediaStorage | None = None) -> list[Check]:
+    """Media storage is configured and a small file can be written and read back."""
+    if settings.media_storage_backend == "s3":
+        problems = s3_settings_problems(settings)
+        if problems:
+            return [_fail("media", f"MEDIA_STORAGE_BACKEND is s3 but {p}") for p in problems]
+        where = f"bucket {settings.s3_bucket}"
+    else:
+        where = "local disk (fine for one server; use s3 with more than one)"
+    try:
+        storage = storage or get_media_storage()
+        stamp = datetime.now(UTC).isoformat().encode()
+        await storage.put_bytes(MEDIA_CHECK_KEY, stamp, "text/plain")
+        if await storage.get_bytes(MEDIA_CHECK_KEY) != stamp:
+            return [_fail("media", f"{where}: read back something else than was written")]
+    except Exception as exc:  # noqa: BLE001 - any failure means media can't be stored
+        return [_fail("media", f"{where}: can't write and read a file ({type(exc).__name__})")]
+    return [_ok("media", f"stored on {where}")]
 
 
 def _alembic_heads() -> set[str]:
@@ -226,11 +250,13 @@ async def check_tenant(
 
 
 async def run_preflight(
-    db: AsyncSession, settings: Settings, *, tenant_slug: str | None = None
+    db: AsyncSession, settings: Settings, *, tenant_slug: str | None = None,
+    media: MediaStorage | None = None,
 ) -> list[Check]:
     checks = check_settings(settings)
     services = await check_services(db, settings)
     checks += services
+    checks += await check_media(settings, media)
     if any(c.area == "database" and c.status is Status.FAIL for c in services[:1]):
         return checks  # can't read tenants without a database
     query = select(Tenant).where(Tenant.is_active.is_(True)).order_by(Tenant.slug)

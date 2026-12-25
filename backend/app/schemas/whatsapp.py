@@ -34,6 +34,8 @@ class TenantWhatsAppConfigRead(BaseModel):
     has_verify_token: bool
     order_update_template: str | None = None
     template_language: str = "en"
+    hinglish_template: str | None = None
+    hinglish_template_language: str = "hi"
 
 
 class TenantWhatsAppTemplatesUpdate(BaseModel):
@@ -45,3 +47,9 @@ class TenantWhatsAppTemplatesUpdate(BaseModel):
         default=None, min_length=1, max_length=512, pattern=r"^[a-z0-9_]+$"
     )
     template_language: str = Field(default="en", min_length=2, max_length=16)
+    # Optional: the same template registered in Hinglish, for customers who reply in
+    # Hinglish (same two parameters). Omitted: left unchanged.
+    hinglish_template: str | None = Field(
+        default=None, min_length=1, max_length=512, pattern=r"^[a-z0-9_]+$"
+    )
+    hinglish_template_language: str = Field(default="hi", min_length=2, max_length=16)

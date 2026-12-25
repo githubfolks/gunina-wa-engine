@@ -37,7 +37,13 @@ from app.schemas.ai import (
     ExtractedLineItem,
 )
 from app.services.bill_pdf import invoice_pdf_bytes
-from app.services.bot_text import customer_language, has_devanagari, localize, t
+from app.services.bot_text import (
+    customer_language,
+    has_devanagari,
+    localize,
+    t,
+    use_tenant_texts,
+)
 from app.services.escalation_service import open_escalation_task
 from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.notification_service import (
@@ -57,6 +63,7 @@ from app.services.rag_service import (
     search_catalog_items,
     search_store_policies,
 )
+from app.services.registration_service import handle_unregistered_message
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +413,7 @@ async def process_ready_webhook_event(
     tenant = (
         await db.execute(select(Tenant).where(Tenant.id == event.tenant_id))
     ).scalar_one()
+    use_tenant_texts(tenant.bot_text_overrides)
 
     customer = (
         await db.execute(
@@ -420,14 +428,16 @@ async def process_ready_webhook_event(
     ).scalar_one_or_none()
 
     if customer is None:
-        # Language unknown: say it in both.
+        # Not in Tally (or removed from it): the shop can ask to register.
+        event.processing_status = "processed"
+        reply = await handle_unregistered_message(
+            db, tenant=tenant, event=event, push_provider=push_provider
+        )
         outcome = OrchestrationOutcome(
-            reply_text=f"{t('unregistered', 'en')}\n\n{t('unregistered', 'hi')}",
+            reply_text=reply,
             conversation_state=ConversationState.ESCALATED.value,
             escalated=True,
         )
-        event.processing_status = "processed"
-        await db.commit()
         await _send_reply_if_configured(tenant, event.sender_phone, outcome.reply_text, wa_client)
         return outcome
 
@@ -700,6 +710,7 @@ async def fail_event(
             .execution_options(populate_existing=True)
         )
     ).scalar_one()
+    use_tenant_texts(tenant.bot_text_overrides)
     customer = (
         await db.execute(
             select(Customer)

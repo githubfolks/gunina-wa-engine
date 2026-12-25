@@ -54,6 +54,7 @@ class TaskType(StrEnum):
     DISPATCH = "dispatch"
     DELIVERY = "delivery"
     ESCALATION = "escalation"
+    REGISTRATION = "registration"  # an unknown WhatsApp number asked to become a customer
 
 
 class TaskStatus(StrEnum):
@@ -209,6 +210,13 @@ class Task(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     proof_of_delivery_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # For registration tasks: the request from the unknown number.
+    registration_request_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("registration_requests.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     acted_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

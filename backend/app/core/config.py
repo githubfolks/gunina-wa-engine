@@ -60,9 +60,22 @@ class Settings(BaseSettings):
     meta_graph_api_version: str = "v22.0"
     meta_http_timeout_seconds: float = 15.0
 
-    # Media storage (local adapter for dev; S3/R2 adapter in prod)
-    media_storage_backend: str = "local"
+    # Media storage: "local" (one server; files under MEDIA_LOCAL_DIR) or "s3" (any
+    # S3-compatible store: AWS S3, Cloudflare R2, MinIO, Google Cloud Storage via its XML API
+    # and HMAC keys). Needed with more than one API or worker server.
+    media_storage_backend: Literal["local", "s3"] = "local"
     media_local_dir: str = "./storage/media"
+    s3_bucket: str | None = None
+    # Empty: AWS S3 in S3_REGION. R2: https://<account>.r2.cloudflarestorage.com;
+    # GCS: https://storage.googleapis.com; MinIO: its URL.
+    s3_endpoint_url: str | None = None
+    s3_region: str = "us-east-1"  # R2: "auto"; GCS: the bucket's location, e.g. "asia-south1"
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+    s3_key_prefix: str = ""  # e.g. "prod/" to share a bucket
+    # Bucket in the URL path instead of the host name (MinIO needs this).
+    s3_force_path_style: bool = False
+    s3_timeout_seconds: float = 30.0
 
     # Layer 2 AI Providers (all configurable; keys from env, never hardcoded)
     sarvam_api_base_url: str = "https://api.sarvam.ai"
@@ -89,6 +102,7 @@ class Settings(BaseSettings):
     # Media / push / list limits
     media_max_download_bytes: int = 25 * 1024 * 1024
     expo_push_url: str = "https://exp.host/--/api/v2/push/send"
+    expo_receipts_url: str = "https://exp.host/--/api/v2/push/getReceipts"
     # Error tracking (Sentry). Empty = off.
     sentry_dsn: str | None = None
     sentry_traces_sample_rate: float = Field(default=0.0, ge=0.0, le=1.0)

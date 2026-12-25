@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
@@ -51,6 +52,9 @@ class Customer(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     # Who set it: "auto" (detected; may change with later messages), "customer" or "staff"
     # (a choice; detection never overrides it).
     reply_language_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # From the Tally ledger, printed on bill copies.
+    gstin: Mapped[str | None] = mapped_column(String(15), nullable=True)
+    address: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class CatalogItem(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
@@ -79,6 +83,8 @@ class CatalogItem(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     )
     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # HSN/SAC code from Tally's GST details, printed on bill copies.
+    hsn_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
 
 
 class StorePolicy(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
@@ -96,3 +102,43 @@ class StorePolicy(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class RegistrationStatus(StrEnum):
+    COLLECTING = "collecting"  # the bot asked for the shop's details
+    PENDING = "pending"  # details received: staff create the ledger in Tally
+    REGISTERED = "registered"  # a synced Tally ledger now has this number
+    DECLINED = "declined"
+
+
+class RegistrationRequest(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
+    """A WhatsApp number not in Tally asking to become a customer. Staff create the ledger
+    in Tally with this mobile number; the next customer sync links it and tells the shop."""
+
+    __tablename__ = "registration_requests"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "whatsapp_phone", name="uq_registration_tenant_phone"),
+    )
+
+    whatsapp_phone: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=RegistrationStatus.COLLECTING.value, index=True
+    )
+    shop_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    gstin: Mapped[str | None] = mapped_column(String(15), nullable=True)
+    details: Mapped[str | None] = mapped_column(Text, nullable=True)  # as the shop typed it
+    language: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    last_message_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True
+    )
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decline_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # When the shop was told the outcome on WhatsApp (registered or declined).
+    announced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

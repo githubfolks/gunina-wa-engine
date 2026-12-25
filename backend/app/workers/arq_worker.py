@@ -29,8 +29,8 @@ from app.services.embedding_service import (
     enqueue_embedding_job,
     tenants_with_pending_embeddings,
 )
-from app.services.notification_service import alert_stale_sync_agents
-from app.services.push_service import get_push_provider
+from app.services.notification_service import alert_stale_sync_agents, check_push_receipts
+from app.services.push_service import get_push_provider, get_receipt_provider
 from app.services.whatsapp_service import (
     MEDIA_FAILURE_REPLY,
     MediaDownloadRetry,
@@ -199,6 +199,12 @@ async def alert_stale_sync_agents_job(ctx: dict[str, Any]) -> int:
         )
 
 
+async def check_push_receipts_job(ctx: dict[str, Any]) -> int:
+    """Cron: remove device tokens that Expo's push receipts report as no longer registered."""
+    async with AsyncSessionLocal() as db:
+        return await check_push_receipts(db, get_receipt_provider())
+
+
 async def purge_expired_refresh_tokens_job(ctx: dict[str, Any]) -> int:
     async with AsyncSessionLocal() as db:
         return await purge_expired_refresh_tokens(db, older_than=timedelta(days=1))
@@ -215,6 +221,7 @@ class WorkerSettings:
         cron(sweep_stuck_webhook_events, second=0),  # every minute
         cron(sweep_pending_embeddings, minute=set(range(0, 60, 10)), second=30),
         cron(alert_stale_sync_agents_job, minute=set(range(0, 60, 5)), second=15),
+        cron(check_push_receipts_job, minute={5, 20, 35, 50}, second=40),
         cron(purge_expired_refresh_tokens_job, hour=3, minute=0, second=45),
     ]
     on_startup = startup

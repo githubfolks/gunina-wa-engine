@@ -32,7 +32,7 @@ or **[real WhatsApp]** need the live service and only pass once run against it.
 | [ ] | Order an item whose name contains `&` or Hindi text. | Matched, and the name shows correctly in the summary. | |
 | [ ] | Open **Customers**. | Sundry Debtors with a mobile number are listed with credit limit and balance; ledgers without a number are skipped. | |
 | [ ] | **[real Tally]** Change an item's selling rate in Tally, wait one cycle. | The next price answer and order summary use the new rate. | |
-| [ ] | Delete (or with fake Tally, remove from `stock_items.xml`) one item and one customer ledger, wait one cycle. | The item can't be ordered; the customer shows **Not in Tally** under **Customers** and the bot answers that number as unregistered. Restoring both brings them back next cycle. | |
+| [ ] | Delete (or with fake Tally, remove from `stock_items.xml`) one item and one customer ledger, wait one cycle. | The item can't be ordered; the customer shows **Not in Tally** under **Customers** and the bot offers that number registration. Restoring both brings them back next cycle. | |
 | [ ] | Create a new ledger with the deleted customer's mobile number, wait two cycles. | The first cycle's sync log names both ledgers; after the next one the new ledger is listed with the number, the old one shows **Moved to new ledger**, and the bot greets the number as the new ledger. | |
 | [ ] | Stop the agent for longer than the stale-agent alert time (15 min by default). | Admins get a "sync agent offline" alert; the console overview flags the agent. Restarting clears it. | |
 
@@ -40,7 +40,11 @@ or **[real WhatsApp]** need the live service and only pass once run against it.
 
 | | Do this | Expected | Notes |
 |---|---|---|---|
-| [ ] | From **Phone B**, send "hi". | "Your WhatsApp number is not yet linked to a registered account…". No order is created. | |
+| [ ] | From **Phone B**, send "hi". | "Welcome! This WhatsApp number isn't registered with us yet…" in English and Hinglish, asking for shop name, city and GSTIN. No order is created. | |
+| [ ] | From Phone B, send "ok", then "Test Shop, Jaipur, <a GSTIN>". | "ok" gets asked again for the details; the details get "Thank you, Test Shop!…". Managers get a push and a **New customer** task (app), and the request shows under **Customers → Registration requests**. Another message gets "Your registration is with our team…". | |
+| [ ] | Create a Sundry Debtors ledger with Phone B's mobile in Tally (fake: add it to `debtors.xml`), wait one cycle. | Phone B gets "Your account is ready…"; the task closes and the request leaves the list. "hi" from Phone B now opens the menu. | |
+| [ ] | From a third number, register, then **Decline** it in the console. | The shop gets "Sorry, we couldn't register this number…"; the task is closed as rejected. | |
+| [ ] | In the console under **Bot replies**, change the welcome text (English) and save. Try a text with a placeholder removed. | Phone A's next "hi" gets the new text; another tenant's customers don't. The broken text is refused with the placeholders it needs. **Reset to default** brings back the original. | |
 | [ ] | From **Phone A**, send "hi" (also try "menu", "namaste"). | Welcome message with a **Menu** button. The menu lists Place an order, Repeat last order, My orders, My balance, My bills, Talk to our team, Language. | |
 | [ ] | Tap **Place an order**. | Instructions on how to send a list (type, voice note or photo). | |
 | [ ] | Send "Hindi" (or pick Hinglish under **Language**). | "Theek hai, ab hum Hinglish mein reply karenge." All later replies are in Hinglish. | |
@@ -140,6 +144,7 @@ or **[real WhatsApp]** need the live service and only pass once run against it.
 | [ ] | Menu → **My bills**. | The 5 latest bills with number, date and amount; the PDF of the latest is attached. | |
 | [ ] | Ask for one bill by number ("bill 12 bhejo"). | That bill's PDF. A wrong number gets "I couldn't find bill …". | |
 | [ ] | Open the bill copy PDF. | Items, quantities, rates, charges (GST, freight, discount, round-off) and total match the invoice. Marked as a copy, not the tax invoice. | |
+| [ ] | Enter your business address and GSTIN under **Tally sync → Bill copy details**; give a stock item an HSN code, a customer ledger a GSTIN and address, and an item a Hindi name in Tally. Wait one cycle and open a new bill copy. | Your address and GSTIN at the top; the customer's GSTIN and address under "To"; an HSN column; Hindi names printed in Devanagari, not "?". | |
 | [ ] | **[real Tally]** Compare 3 bill copies with Tally's printouts: one plain, one with a discount, one with freight. | Lines, charges and total match. | |
 | [ ] | In the app, open **Invoices** as a dealer user. | Only that dealer's invoices are visible. | |
 
@@ -148,6 +153,7 @@ or **[real WhatsApp]** need the live service and only pass once run against it.
 | | Do this | Expected | Notes |
 |---|---|---|---|
 | [ ] | **[real WhatsApp]** Approve or cancel an order more than 24 h after the customer's last message. | The customer gets the approved order-update template instead of a free-text message. | |
+| [ ] | **[real WhatsApp]** With a Hinglish template also set (**WhatsApp → Order update template**), do the same for a customer whose bot language is Hinglish. | That customer gets the Hinglish template, with the status in Hinglish; an English customer still gets the first one. | |
 | [ ] | Do the same with no approved template configured. | Nothing is sent; the console overview shows a skipped update with the reason, so staff can phone. | |
 | [ ] | From Phone A, send **STOP**. | "You will no longer receive order update messages…". Later approvals and cancellations are not messaged, and are logged as skipped. | |
 | [ ] | After STOP, send an order. | Ordering still works. | |

@@ -6,5 +6,15 @@
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		-Server
 	}
-	reverse_proxy admin:8080
+	# Tally gateway for clients on TallyPrime Cloud Access (profile tally-gateway; see
+	# docs/TALLY_GATEWAY.md). Without that profile these requests get 502.
+	handle /tally/* {
+		request_body {
+			max_size 2MB
+		}
+		reverse_proxy tally-gateway:9100
+	}
+	handle {
+		reverse_proxy admin:8080
+	}
 }

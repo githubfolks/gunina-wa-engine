@@ -21,11 +21,13 @@ dependencies = [
     "httpx>=0.28.0,<1.0.0",
     "sentry-sdk>=2.30",
     "fpdf2>=2.9.0",
+    "uharfbuzz>=0.39",
 ]
 
 [dependency-groups]
 dev = [
     "fakeredis>=2.26,<3",
+    "pypdf>=5.0,<7",
     "pytest>=8.3.0,<9.0.0",
     "pytest-asyncio>=0.25.0,<1.0.0",
     "ruff>=0.9.0,<1.0.0",

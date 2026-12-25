@@ -73,12 +73,13 @@ def test_invoice_is_parsed_with_party_total_and_linked_order_numbers() -> None:
         "amount": "1416.00",  # the party line, not the tax line
         "tally_ledger_name": "Sharma Kirana",
         "order_references": ["ORD-AAA111", "ORD-BBB222"],
+        "party_gstin": None,
         "lines": [
             # Each line carries the Sales Order it was billed against.
             {"name": "Desi Ghee 1L", "quantity": "", "rate": "", "amount": "0",
-             "order_reference": "ORD-AAA111"},
+             "order_reference": "ORD-AAA111", "hsn": None},
             {"name": "Desi Ghee 1L", "quantity": "", "rate": "", "amount": "0",
-             "order_reference": "ORD-AAA111"},
+             "order_reference": "ORD-AAA111", "hsn": None},
         ],
         "charges": [{"name": "Output GST", "amount": "216.00"}],
     }
@@ -106,7 +107,7 @@ def test_invoice_lines_and_charges_for_the_bill_copy() -> None:
     [inv] = parse_sales_invoices_xml(_envelope(voucher))
     assert inv["lines"] == [
         {"name": "Desi Ghee 1L", "quantity": "2 TIN", "rate": "600.00/TIN", "amount": "1200.00",
-         "order_reference": None}  # not made against a Sales Order
+         "order_reference": None, "hsn": None}  # not made against a Sales Order
     ]
     assert inv["charges"] == [
         {"name": "CGST 9%", "amount": "108.00"}, {"name": "SGST 9%", "amount": "108.00"},

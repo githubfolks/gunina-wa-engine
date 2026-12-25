@@ -125,12 +125,17 @@ function ConnectionCard({ config, onSaved }: { config: WhatsAppConfig; onSaved: 
 function TemplateCard({ config, onSaved }: { config: WhatsAppConfig; onSaved: () => void }) {
   const [name, setName] = useState(config.order_update_template ?? "");
   const [language, setLanguage] = useState(config.template_language);
+  const [hiName, setHiName] = useState(config.hinglish_template ?? "");
+  const [hiLanguage, setHiLanguage] = useState(config.hinglish_template_language);
   const { busy, run } = useAction();
   useEffect(() => {
     setName(config.order_update_template ?? "");
     setLanguage(config.template_language);
+    setHiName(config.hinglish_template ?? "");
+    setHiLanguage(config.hinglish_template_language);
   }, [config]);
   const valid = name === "" || isValidTemplateName(name);
+  const hiValid = hiName === "" || isValidTemplateName(hiName);
 
   return (
     <Card
@@ -170,12 +175,42 @@ function TemplateCard({ config, onSaved }: { config: WhatsAppConfig; onSaved: ()
             <span className="field-hint">As approved, e.g. en, en_US, hi</span>
           </label>
         </div>
+        <div className="form-grid">
+          <label className="field">
+            Hinglish template (optional)
+            <input
+              value={hiName}
+              onChange={(e) => setHiName(e.target.value.trim())}
+              placeholder="order_update_hinglish"
+              aria-invalid={!hiValid}
+            />
+            <span className="field-hint">
+              {hiValid
+                ? "Sent to customers who reply in Hinglish; the status is sent in Hinglish too. Empty: they get the template above."
+                : "Lowercase letters, digits and underscores only."}
+            </span>
+          </label>
+          <label className="field">
+            Hinglish language code
+            <input value={hiLanguage} onChange={(e) => setHiLanguage(e.target.value.trim())} placeholder="hi" />
+            <span className="field-hint">As approved, usually hi</span>
+          </label>
+        </div>
         <div className="form-actions">
           <button
             className="btn primary"
-            disabled={busy || !valid || language.length < 2}
+            disabled={busy || !valid || !hiValid || language.length < 2 || hiLanguage.length < 2}
             onClick={() =>
-              run(() => api.saveTemplates(name || null, language), "Template saved").then((ok) => ok && onSaved())
+              run(
+                () =>
+                  api.saveTemplates({
+                    order_update_template: name || null,
+                    template_language: language,
+                    hinglish_template: hiName || null,
+                    hinglish_template_language: hiLanguage,
+                  }),
+                "Template saved",
+              ).then((ok) => ok && onSaved())
             }
           >
             Save template
