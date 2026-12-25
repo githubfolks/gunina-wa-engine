@@ -121,6 +121,8 @@ or **[real WhatsApp]** need the live service and only pass once run against it.
 | [ ] | As the sales rep the dispatch task is assigned to, open it in the app and mark it **packed**. | Order status: packed. | |
 | [ ] | Mark it **dispatched**, then **delivered**. | Status moves forward each time. It can't move backwards or skip a closed task. | |
 | [ ] | As a different sales rep, try to update the same task. | Refused: "This task is not assigned to you". | |
+| [ ] | As a manager, open the app's **Customers** tab, search for Phone A's customer and tap **Change Rep** to move it to another sales rep. | The card shows the new rep; that customer's open dispatch and escalation tasks now show for the new rep. **Not assigned** removes the rep. | |
+| [ ] | As a sales rep, open **Customers**. | Opens on **Mine** (customers assigned to you), with balance, credit limit and a Call button. No **Change Rep** button. | |
 | [ ] | From Phone A, menu → **My orders**. | The 3 latest orders from the last 30 days with their current status. | |
 | [ ] | From a customer with no orders in 30 days, ask "My orders". | "I couldn't find any orders from your number in the last 30 days…". | |
 

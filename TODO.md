@@ -55,8 +55,9 @@ The steps below are put in order in [docs/GO_LIVE.md](docs/GO_LIVE.md);
 - [x] **Admin console** (`admin-web/`, light theme): overview, approvals, orders (cancel,
       requeue, Tally cancellations), customers with rep assignment, users, WhatsApp connection
       and template, sync agent tokens, credit settings.
-- [ ] **Customer list and rep assignment in the mobile app.** Available in the admin console;
-      a mobile screen is optional.
+- [x] **Customer list and rep assignment in the mobile app.** Customers tab for admins,
+      managers and sales reps: search by name, ledger or phone, balance and credit limit, call
+      button; admins and managers change the rep. Sales reps open on their own customers.
 - [x] **CI.** `.github/workflows/ci.yml` (backend with pgvector Postgres, sync agent, mobile,
       admin console). First real run happens on the PR.
 - [ ] **Monitoring.** Done: optional Sentry for API and worker (`SENTRY_DSN`, no bodies,
