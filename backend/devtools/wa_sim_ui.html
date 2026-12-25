@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp simulator</title>
+<style>
+  :root {
+    --bg: #eae6df; --panel: #f0f2f5; --header: #075e54; --header-ink: #fff;
+    --bot: #fff; --me: #d9fdd3; --ink: #111b21; --muted: #667781; --accent: #00897b;
+    --danger: #c62828; --line: #d1d7db; --shadow: 0 1px 0.5px rgba(11, 20, 26, 0.13);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 14.5px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans",
+      "Noto Sans Devanagari", sans-serif;
+    color: var(--ink); background: #d8dbdc; display: flex; justify-content: center;
+  }
+  .phone {
+    width: 100%; max-width: 520px; height: 100%; display: flex; flex-direction: column;
+    background: var(--bg); box-shadow: 0 0 24px rgba(0, 0, 0, 0.12);
+  }
+  header {
+    background: var(--header); color: var(--header-ink); padding: 10px 12px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  .avatar {
+    width: 38px; height: 38px; border-radius: 50%; background: #25d366; color: #fff;
+    display: grid; place-items: center; font-weight: 600; flex: none;
+  }
+  .who { flex: 1; min-width: 0; }
+  .who b { display: block; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .who span { font-size: 12.5px; opacity: 0.85; }
+  header button {
+    background: none; border: 0; color: inherit; font-size: 20px; cursor: pointer;
+    width: 36px; height: 36px; border-radius: 50%;
+  }
+  header button:hover { background: rgba(255, 255, 255, 0.12); }
+  .numberbar {
+    background: var(--panel); padding: 8px 12px; display: flex; gap: 8px; align-items: center;
+    border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted);
+  }
+  .numberbar input {
+    flex: 1; font: inherit; font-size: 14px; color: var(--ink); padding: 6px 10px;
+    border: 1px solid var(--line); border-radius: 8px; background: #fff;
+  }
+  .menu-pop {
+    position: absolute; right: 8px; top: 52px; background: #fff; border-radius: 8px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); padding: 6px 0; z-index: 5; min-width: 220px;
+  }
+  .menu-pop button {
+    display: block; width: 100%; text-align: left; border: 0; background: none; padding: 10px 16px;
+    font: inherit; cursor: pointer; color: var(--ink);
+  }
+  .menu-pop button:hover { background: var(--panel); }
+  .menu-pop small { display: block; color: var(--muted); font-size: 12px; }
+  #chat { flex: 1; overflow-y: auto; padding: 12px 10px 4px; }
+  .day {
+    text-align: center; margin: 6px 0 10px;
+  }
+  .day span {
+    background: #fff; color: var(--muted); font-size: 12px; padding: 4px 10px; border-radius: 8px;
+    box-shadow: var(--shadow);
+  }
+  .row { display: flex; margin: 2px 0 6px; }
+  .row.customer { justify-content: flex-end; }
+  .bubble {
+    max-width: 82%; padding: 6px 9px 4px; border-radius: 8px; box-shadow: var(--shadow);
+    background: var(--bot); position: relative; word-wrap: break-word;
+  }
+  .customer .bubble { background: var(--me); }
+  .text { white-space: pre-wrap; }
+  .meta { font-size: 11px; color: var(--muted); text-align: right; margin-top: 2px; }
+  .meta.err { color: var(--danger); text-align: left; white-space: normal; }
+  .tapped { font-style: italic; color: #3b4a54; }
+  .tapped::before { content: "↪ "; }
+  .actions { margin-top: 6px; border-top: 1px solid #e9edef; }
+  .actions button, .list-open {
+    display: block; width: 100%; background: none; border: 0; border-bottom: 1px solid #e9edef;
+    color: var(--accent); font: inherit; font-weight: 500; padding: 8px 4px; cursor: pointer;
+  }
+  .actions button:last-child { border-bottom: 0; }
+  .actions button:hover, .list-open:hover { background: #f5f6f6; }
+  .list-open { border-top: 1px solid #e9edef; border-bottom: 0; margin-top: 6px; }
+  .card {
+    display: flex; gap: 10px; align-items: center; background: #f5f6f6; border-radius: 6px;
+    padding: 8px; text-decoration: none; color: var(--ink);
+  }
+  .card .icon {
+    width: 34px; height: 40px; border-radius: 4px; background: #e53935; color: #fff;
+    display: grid; place-items: center; font-size: 11px; font-weight: 700; flex: none;
+  }
+  .card small { display: block; color: var(--muted); }
+  .label {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .bubble img { max-width: 240px; max-height: 240px; display: block; border-radius: 6px; }
+  .bubble audio { width: 240px; display: block; }
+  .typing .bubble { color: var(--muted); font-style: italic; }
+  .empty { text-align: center; color: var(--muted); margin-top: 30%; padding: 0 30px; }
+  .notice {
+    background: #fff3cd; color: #6b5300; font-size: 13px; padding: 8px 12px;
+    border-bottom: 1px solid #f0dc9a;
+  }
+  .notice.error { background: #fdecea; color: var(--danger); border-color: #f5c6c4; }
+  footer {
+    background: var(--panel); padding: 8px; display: flex; gap: 6px; align-items: flex-end;
+    position: relative;
+  }
+  footer textarea {
+    flex: 1; resize: none; font: inherit; padding: 9px 12px; border-radius: 20px; border: 0;
+    max-height: 120px; outline: none; background: #fff;
+  }
+  .round {
+    width: 42px; height: 42px; border-radius: 50%; border: 0; cursor: pointer; flex: none;
+    font-size: 19px; display: grid; place-items: center;
+  }
+  .send { background: var(--accent); color: #fff; }
+  .send:disabled { opacity: 0.5; cursor: default; }
+  .attach { background: none; color: var(--muted); font-size: 24px; }
+  .attach-pop {
+    position: absolute; bottom: 58px; left: 8px; background: #fff; border-radius: 10px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); padding: 6px 0; min-width: 230px;
+  }
+  .attach-pop button {
+    display: flex; gap: 10px; align-items: center; width: 100%; border: 0; background: none;
+    padding: 10px 14px; font: inherit; cursor: pointer; text-align: left; color: var(--ink);
+  }
+  .attach-pop button:hover { background: var(--panel); }
+  .attach-pop small { color: var(--muted); display: block; font-size: 12px; }
+  .sheet-bg {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); display: flex;
+    justify-content: center; align-items: flex-end; z-index: 10;
+  }
+  .sheet {
+    background: #fff; width: 100%; max-width: 520px; border-radius: 14px 14px 0 0;
+    max-height: 75%; overflow-y: auto; padding-bottom: 8px;
+  }
+  .sheet h2 {
+    font-size: 16px; margin: 0; padding: 16px; border-bottom: 1px solid #e9edef;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .sheet h2 button { border: 0; background: none; font-size: 20px; cursor: pointer; color: var(--muted); }
+  .sheet .rowbtn {
+    display: block; width: 100%; text-align: left; border: 0; background: none;
+    padding: 12px 16px; border-bottom: 1px solid #f0f2f5; font: inherit; cursor: pointer;
+  }
+  .sheet .rowbtn:hover { background: var(--panel); }
+  .sheet .rowbtn small { display: block; color: var(--muted); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="phone">
+  <header>
+    <div class="avatar" id="avatar">B</div>
+    <div class="who">
+      <b id="title">Business</b>
+      <span id="subtitle">Simulated WhatsApp</span>
+    </div>
+    <button id="menuBtn" title="More" aria-label="More options">⋮</button>
+  </header>
+  <div class="menu-pop" id="menuPop" hidden>
+    <button id="resendBtn">Deliver last message again<small>As Meta does on a retry: the backend should ignore it</small></button>
+    <button id="clearBtn">Clear this chat<small>Only hides it here; nothing changes in the backend</small></button>
+  </div>
+  <div class="numberbar">
+    <label for="phone">Customer</label>
+    <input id="phone" list="numbers" inputmode="tel" placeholder="WhatsApp number, e.g. 919811100001" autocomplete="off">
+    <datalist id="numbers"></datalist>
+  </div>
+  <div class="notice error" id="notice" hidden></div>
+  <main id="chat" aria-live="polite"></main>
+  <footer>
+    <div class="attach-pop" id="attachPop" hidden>
+      <button data-kind="audio">🎤<span>Voice note<small>.ogg, .mp3, .m4a</small></span></button>
+      <button data-kind="image">🖼️<span>Photo<small>The text box becomes the caption</small></span></button>
+      <button data-kind="document">📄<span>Document<small>The text box becomes the caption</small></span></button>
+    </div>
+    <input type="file" id="fileInput" hidden>
+    <button class="round attach" id="attachBtn" title="Attach" aria-label="Attach a file">+</button>
+    <textarea id="text" rows="1" placeholder="Message as the customer"></textarea>
+    <button class="round send" id="sendBtn" title="Send" aria-label="Send">➤</button>
+  </footer>
+</div>
+
+<div class="sheet-bg" id="sheetBg" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <h2><span id="sheetTitle">Menu</span><button id="sheetClose" aria-label="Close">✕</button></h2>
+    <div id="sheetRows"></div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const chat = $("chat"), phoneInput = $("phone"), text = $("text");
+let config = {}, lastJson = "", attachKind = "", waitingSince = 0;
+
+function phone() { return phoneInput.value.replace(/\D/g, ""); }
+function el(tag, cls, content) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (content !== undefined) e.textContent = content;
+  return e;
+}
+function hhmm(at) {
+  return new Date(at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+function showNotice(message) {
+  $("notice").textContent = message;
+  $("notice").hidden = !message;
+}
+
+async function api(path, body) {
+  const opts = body instanceof FormData
+    ? { method: "POST", body }
+    : body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+    : {};
+  const resp = await fetch(path, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+function statusLine(m) {
+  const meta = el("div", "meta");
+  const word = { sent: "✓✓", sending: "…", duplicate: "✓✓ duplicate: ignored by the backend",
+                 ignored: "not accepted", error: "not delivered" }[m.status] || m.status;
+  meta.textContent = `${hhmm(m.at)}  ${word}`;
+  const box = document.createDocumentFragment();
+  box.append(meta);
+  if (m.error) box.append(el("div", "meta err", m.error));
+  return box;
+}
+
+function mediaBlock(m) {
+  if (m.kind === "image" && m.media_url) {
+    const img = el("img"); img.src = m.media_url; img.alt = m.filename || "photo";
+    return img;
+  }
+  if (m.kind === "audio" && m.media_url) {
+    const audio = el("audio"); audio.controls = true; audio.src = m.media_url;
+    return audio;
+  }
+  return docCard(m.filename || "file", m.media_url, m.mime_type || "");
+}
+
+function docCard(name, url, note) {
+  const card = el(url ? "a" : "div", "card");
+  if (url) { card.href = url; card.target = "_blank"; card.rel = "noopener"; }
+  const ext = (name.split(".").pop() || "FILE").slice(0, 4).toUpperCase();
+  card.append(el("div", "icon", ext));
+  const info = el("div");
+  info.append(el("div", "", name));
+  info.append(el("small", "", url ? `${note ? note + " · " : ""}Open` : note));
+  card.append(info);
+  return card;
+}
+
+function renderCustomer(m) {
+  const row = el("div", "row customer"), b = el("div", "bubble");
+  if (m.kind === "tap") b.append(el("div", "text tapped", m.body));
+  else if (m.kind === "resend") b.append(el("div", "text tapped", "Last message delivered again"));
+  else if (m.kind === "text") b.append(el("div", "text", m.body));
+  else {
+    b.append(mediaBlock(m));
+    if (m.body) b.append(el("div", "text", m.body));
+  }
+  b.append(statusLine(m));
+  row.append(b);
+  return row;
+}
+
+function renderBot(m) {
+  const row = el("div", "row bot"), b = el("div", "bubble");
+  if (m.kind === "template") {
+    b.append(el("div", "label", `Template · ${m.template} (${m.template_language})`));
+    b.append(el("div", "text", m.template_params.length ? m.template_params.join(" · ") : "(no parameters)"));
+  } else if (m.kind === "document") {
+    b.append(docCard(m.filename || "document", m.media_url, "PDF"));
+    if (m.body) b.append(el("div", "text", m.body));
+  } else {
+    b.append(el("div", "text", m.body));
+  }
+  if (m.kind === "buttons") {
+    const actions = el("div", "actions");
+    m.options.forEach((o, i) => {
+      const btn = el("button", "", o.title);
+      btn.onclick = () => tap(m.id, i, o.title);
+      actions.append(btn);
+    });
+    b.append(actions);
+  }
+  if (m.kind === "list") {
+    const open = el("button", "list-open", `☰  ${m.list_button || "Options"}`);
+    open.onclick = () => openSheet(m);
+    b.append(open);
+  }
+  b.append(el("div", "meta", hhmm(m.at)));
+  row.append(b);
+  return row;
+}
+
+function render(messages) {
+  const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 80;
+  chat.replaceChildren();
+  if (!phone()) {
+    chat.append(el("div", "empty", "Enter a customer's WhatsApp number above to start chatting as them."));
+    return;
+  }
+  if (!messages.length) {
+    chat.append(el("div", "empty", "No messages yet. Say \"hi\" to bring up the bot's menu."));
+  }
+  let day = "";
+  for (const m of messages) {
+    const d = new Date(m.at * 1000).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+    if (d !== day) {
+      day = d;
+      const sep = el("div", "day"); sep.append(el("span", "", d)); chat.append(sep);
+    }
+    chat.append(m.from === "bot" ? renderBot(m) : renderCustomer(m));
+  }
+  const last = messages[messages.length - 1];
+  if (last && last.from === "customer" && ["sent"].includes(last.status)
+      && Date.now() / 1000 - last.at < 45) {
+    const row = el("div", "row typing"), b = el("div", "bubble", "typing…");
+    row.append(b); chat.append(row);
+  } else if (last && last.from === "customer" && last.status === "sent") {
+    const row = el("div", "row typing");
+    row.append(el("div", "bubble", "No reply after 45 s. Is the worker running, with META_GRAPH_API_BASE_URL pointing here?"));
+    chat.append(row);
+  }
+  if (nearBottom || waitingSince) chat.scrollTop = chat.scrollHeight;
+  waitingSince = 0;
+}
+
+async function refresh(force) {
+  if (!phone()) { lastJson = ""; render([]); return; }
+  try {
+    const data = await api(`/ui/api/messages?phone=${phone()}`);
+    const json = JSON.stringify(data.messages) + Math.floor(Date.now() / 5000);
+    if (force || json !== lastJson) { lastJson = json; render(data.messages); }
+  } catch (e) {
+    showNotice(`Simulator not reachable: ${e.message}`);
+  }
+}
+
+async function act(fn) {
+  showNotice("");
+  if (!phone()) { showNotice("Enter the customer's WhatsApp number first."); phoneInput.focus(); return; }
+  localStorage.setItem("wa_sim_phone", phone());
+  waitingSince = Date.now();
+  try { await fn(); } catch (e) { showNotice(e.message); }
+  refresh(true);
+}
+
+function sendText() {
+  const value = text.value.trim();
+  if (!value) return;
+  text.value = ""; autosize();
+  act(() => api("/ui/api/send", { phone: phone(), text: value }));
+}
+
+function tap(id, index) {
+  closeSheet();
+  act(() => api("/ui/api/tap", { phone: phone(), id, index }));
+}
+
+function openSheet(m) {
+  $("sheetTitle").textContent = m.list_button || "Options";
+  const rows = $("sheetRows"); rows.replaceChildren();
+  m.options.forEach((o, i) => {
+    const btn = el("button", "rowbtn", o.title);
+    if (o.description) btn.append(el("small", "", o.description));
+    btn.onclick = () => tap(m.id, i);
+    rows.append(btn);
+  });
+  $("sheetBg").hidden = false;
+}
+function closeSheet() { $("sheetBg").hidden = true; }
+
+function autosize() { text.style.height = "auto"; text.style.height = Math.min(text.scrollHeight, 120) + "px"; }
+
+$("sendBtn").onclick = sendText;
+text.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendText(); }
+});
+text.addEventListener("input", autosize);
+$("attachBtn").onclick = () => { $("attachPop").hidden = !$("attachPop").hidden; };
+document.querySelectorAll("#attachPop button").forEach((btn) => {
+  btn.onclick = () => {
+    attachKind = btn.dataset.kind;
+    $("fileInput").accept = { audio: "audio/*", image: "image/*", document: "" }[attachKind];
+    $("attachPop").hidden = true;
+    $("fileInput").click();
+  };
+});
+$("fileInput").onchange = () => {
+  const file = $("fileInput").files[0];
+  $("fileInput").value = "";
+  if (!file) return;
+  const form = new FormData();
+  form.append("phone", phone());
+  form.append("kind", attachKind);
+  form.append("caption", attachKind === "audio" ? "" : text.value.trim());
+  form.append("file", file, file.name);
+  if (attachKind !== "audio") { text.value = ""; autosize(); }
+  act(() => api("/ui/api/media", form));
+};
+$("menuBtn").onclick = () => { $("menuPop").hidden = !$("menuPop").hidden; };
+$("resendBtn").onclick = () => { $("menuPop").hidden = true; act(() => api("/ui/api/resend", { phone: phone() })); };
+$("clearBtn").onclick = () => { $("menuPop").hidden = true; act(() => api("/ui/api/clear", { phone: phone() })); };
+$("sheetClose").onclick = closeSheet;
+$("sheetBg").onclick = (e) => { if (e.target === $("sheetBg")) closeSheet(); };
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#menuPop, #menuBtn")) $("menuPop").hidden = true;
+  if (!e.target.closest("#attachPop, #attachBtn")) $("attachPop").hidden = true;
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSheet(); });
+phoneInput.addEventListener("change", () => { localStorage.setItem("wa_sim_phone", phone()); lastJson = ""; refresh(true); });
+phoneInput.addEventListener("input", () => { lastJson = ""; refresh(true); });
+
+(async () => {
+  try {
+    config = await api("/ui/api/config");
+    $("title").textContent = config.tenant;
+    $("avatar").textContent = (config.tenant || "B")[0].toUpperCase();
+    $("subtitle").textContent = `Simulated WhatsApp · ${config.api}`;
+    document.title = `${config.tenant} · WhatsApp simulator`;
+    const list = $("numbers");
+    for (const n of config.numbers) { const o = el("option"); o.value = n; list.append(o); }
+    phoneInput.value = localStorage.getItem("wa_sim_phone") || config.default_phone || "";
+  } catch (e) {
+    showNotice(`Simulator not reachable: ${e.message}`);
+  }
+  refresh(true);
+  setInterval(refresh, 1000);
+})();
+</script>
+</body>
+</html>

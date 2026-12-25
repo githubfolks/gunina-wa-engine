@@ -146,7 +146,9 @@ class OutboundMessage:
     template: str = ""
     template_language: str = ""
     template_params: list[str] = field(default_factory=list)
+    media_id: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    at: float = field(default_factory=time.time)
 
 
 def parse_outbound(payload: dict[str, Any], media_files: dict[str, Path]) -> OutboundMessage:
@@ -191,6 +193,7 @@ def parse_outbound(payload: dict[str, Any], media_files: dict[str, Path]) -> Out
             body=doc.get("caption", ""),
             filename=doc.get("filename", ""),
             saved_to=str(saved) if saved else "",
+            media_id=str(doc.get("id") or ""),
             raw=payload,
         )
     if kind == "template":
@@ -312,7 +315,10 @@ def _multipart(body: bytes, content_type: str) -> tuple[bytes, str, str]:
     raise ValueError("no file part in upload")
 
 
-def make_stub_server(stub: MetaStub, host: str, port: int) -> ThreadingHTTPServer:
+def make_stub_server(stub: MetaStub, host: str, port: int, web: Any = None) -> ThreadingHTTPServer:
+    """The Graph API stub; with ``web`` (a ``wa_sim_web.WebUI``) it also serves the chat page
+    at ``/`` and its API under ``/ui/``."""
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "MetaGraphStub/1.0"
 
@@ -332,6 +338,9 @@ def make_stub_server(stub: MetaStub, host: str, port: int) -> ThreadingHTTPServe
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?")[0].rstrip("/")
+            if web is not None and path.startswith("/ui/"):
+                web.handle_post(self, path)
+                return
             body = self._body()
             if path.endswith("/messages"):
                 self._json(200, stub.record(json.loads(body or b"{}")))
@@ -346,7 +355,11 @@ def make_stub_server(stub: MetaStub, host: str, port: int) -> ThreadingHTTPServe
                 self._json(404, {"error": {"message": f"unknown path {path}"}})
 
         def do_GET(self) -> None:  # noqa: N802
-            path = self.path.split("?")[0].rstrip("/")
+            path, _, query = self.path.partition("?")
+            path = path.rstrip("/")
+            if web is not None and (path == "" or path.startswith("/ui")):
+                web.handle_get(self, path, query)
+                return
             if path.startswith("/_media/"):
                 found = stub.media.get(path.rsplit("/", 1)[-1])
                 if found is None:
@@ -614,7 +627,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--tenant", required=True, help="tenant slug (webhook URL)")
     parser.add_argument(
-        "--phone", required=True, help="customer WhatsApp number, e.g. 919000000001"
+        "--phone", help="customer WhatsApp number, e.g. 919000000001 (optional with --web)"
     )
     parser.add_argument(
         "--app-secret",
@@ -639,9 +652,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--script", type=Path, help="run the lines of this file as input, then exit"
     )
+    parser.add_argument(
+        "--web", action="store_true", help="open a chat page in the browser instead of the terminal"
+    )
     args = parser.parse_args(argv)
     if not args.app_secret:
         parser.error("--app-secret (or WA_SIM_APP_SECRET) is required")
+    if not args.web and not args.phone:
+        parser.error("--phone is required (except with --web)")
+    if args.web:
+        from devtools.wa_sim_web import serve_web
+
+        serve_web(args)
+        return
 
     stub = MetaStub(
         media_dir=args.media_dir,
