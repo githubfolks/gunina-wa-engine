@@ -625,7 +625,11 @@ def main(argv: list[str] | None = None) -> None:
         description="Chat with the WhatsApp bot without Meta: a customer-side webhook sender "
         "and a Graph API stub for the bot's replies.",
     )
-    parser.add_argument("--tenant", required=True, help="tenant slug (webhook URL)")
+    parser.add_argument(
+        "--tenant",
+        default=os.environ.get("WA_SIM_TENANT"),
+        help="tenant slug (webhook URL; or set WA_SIM_TENANT)",
+    )
     parser.add_argument(
         "--phone", help="customer WhatsApp number, e.g. 919000000001 (optional with --web)"
     )
@@ -636,10 +640,15 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--phone-number-id",
-        default=DEFAULT_PHONE_NUMBER_ID,
-        help=f"the tenant's phone number ID (default {DEFAULT_PHONE_NUMBER_ID})",
+        default=os.environ.get("WA_SIM_PHONE_NUMBER_ID") or DEFAULT_PHONE_NUMBER_ID,
+        help=f"the tenant's phone number ID (default {DEFAULT_PHONE_NUMBER_ID}; "
+        "or set WA_SIM_PHONE_NUMBER_ID)",
     )
-    parser.add_argument("--api", default="http://127.0.0.1:8000", help="backend base URL")
+    parser.add_argument(
+        "--api",
+        default=os.environ.get("WA_SIM_API") or "http://127.0.0.1:8000",
+        help="backend base URL (or set WA_SIM_API)",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="address for the Graph API stub")
     parser.add_argument("--port", type=int, default=9200, help="port for the Graph API stub")
     parser.add_argument(
@@ -656,6 +665,8 @@ def main(argv: list[str] | None = None) -> None:
         "--web", action="store_true", help="open a chat page in the browser instead of the terminal"
     )
     args = parser.parse_args(argv)
+    if not args.tenant:
+        parser.error("--tenant (or WA_SIM_TENANT) is required")
     if not args.app_secret:
         parser.error("--app-secret (or WA_SIM_APP_SECRET) is required")
     if not args.web and not args.phone:

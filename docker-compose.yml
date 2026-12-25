@@ -100,6 +100,47 @@ services:
       redis:
         condition: service_healthy
 
+  # Dev only: the WhatsApp simulator (backend/devtools/README.md) in place of Meta, with its
+  # chat page on http://127.0.0.1:${WA_SIM_PORT:-9200}/. Set in .env:
+  #   META_GRAPH_API_BASE_URL=http://wa-sim:9200, WA_SIM_TENANT, WA_SIM_APP_SECRET
+  # then: docker compose --profile sim up -d
+  # Uses the backend image with devtools mounted read-only; the production image has no devtools.
+  wa-sim:
+    image: gunina-wa-backend:latest
+    profiles: ["sim"]
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - devtools.wa_sim
+      - --web
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9200"
+      - --public-url
+      - http://wa-sim:9200
+      - --api
+      - http://api:8000
+      - --media-dir
+      - /tmp/wa_sim_media
+    environment:
+      WA_SIM_TENANT: ${WA_SIM_TENANT:-}
+      WA_SIM_APP_SECRET: ${WA_SIM_APP_SECRET:-}
+      WA_SIM_PHONE_NUMBER_ID: ${WA_SIM_PHONE_NUMBER_ID:-100000000000001}
+    volumes:
+      - ./backend/devtools:/app/devtools:ro
+    ports:
+      - "127.0.0.1:${WA_SIM_PORT:-9200}:9200"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9200/ui/api/config')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
   # Optional TLS front door: DOMAIN=admin.example.com docker compose --profile tls up -d
   caddy:
     image: caddy:2-alpine
