@@ -6,6 +6,9 @@ work. Status as of `main` on 2026-12-25.
 
 ## P0: blockers for the pilot
 
+The steps below are put in order in [docs/GO_LIVE.md](docs/GO_LIVE.md);
+`python -m app.cli preflight` reports what a server or tenant is still missing.
+
 - [x] **Merge the PR stack (#1 → #6) into `main`.** Done 2026-12-24: the order, sync and
       authorization fixes and the MVP pilot work are on `main`.
 - [x] **Tenant onboarding command.** `python -m app.cli create-tenant` creates the tenant and
@@ -37,8 +40,9 @@ work. Status as of `main` on 2026-12-25.
       from env. Still to do: create the EAS project, set `EXPO_PUBLIC_EAS_PROJECT_ID` and the
       real API URLs in `eas.json`, upload FCM and APNs keys, distribute to pilot staff.
 - [ ] **Single-server production setup.** Done: Caddy TLS profile, trusted-proxy wiring with
-      fixed addresses, `deploy/backup.sh`. Still to do: a server, a domain pointing at it, and
-      a daily cron for the backup with an off-server copy.
+      fixed addresses, `deploy/backup.sh` with an off-server copy (`BACKUP_REMOTE`, rclone),
+      the `preflight` check and the runbook. Still to do: a server, a domain pointing at it,
+      the backup cron and its remote, and one test restore.
 
 ## P1: needed during the pilot
 

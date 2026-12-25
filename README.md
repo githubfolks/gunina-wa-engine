@@ -65,14 +65,19 @@ The admin password is prompted for (or generated and printed once without `-it`)
 then signs in to the console and sets up WhatsApp, the order-update template, users and the
 Tally sync agent token from there.
 
+`docker compose exec api python -m app.cli preflight [--tenant <slug>]` checks the server's
+settings, the database and Redis, and each tenant's WhatsApp connection, template, sync agent
+and catalog, and exits 1 while anything fails. The full go-live sequence is in
+[docs/GO_LIVE.md](docs/GO_LIVE.md).
+
 ### HTTPS and backups
 
 - `DOMAIN=admin.example.com docker compose --profile tls up -d` adds Caddy on ports 80/443 with
   an automatic Let's Encrypt certificate. Point Meta's webhook at
   `https://<domain>/api/v1/webhooks/whatsapp/<tenant_slug>`.
 - `deploy/backup.sh /srv/backups` dumps Postgres and archives the media volume (keeps 14 of
-  each) and prints the restore commands. Run it daily from cron and copy the folder off the
-  server.
+  each) and prints the restore commands. Run it daily from cron; with `BACKUP_REMOTE` set to
+  an rclone remote it also copies each backup off the server.
 - Set `SENTRY_DSN` to send errors (never request bodies, headers, query strings or local
   variables) to Sentry.
 
