@@ -67,12 +67,19 @@ async def test_invoiced_order_stops_counting_only_once_the_ledger_snapshot_inclu
                      last_synced_at=NOW - timedelta(hours=2))
     db_session.add(cust)
     await db_session.flush()
-    invoiced_before_snapshot = _order(tenant, cust, "ORD-A", "300",
-                                      invoiced_at=NOW - timedelta(hours=3))
-    invoiced_after_snapshot = _order(tenant, cust, "ORD-B", "200",
-                                     invoiced_at=NOW - timedelta(hours=1))
+    invoiced_before_snapshot = _order(tenant, cust, "ORD-A", "300")
+    invoiced_after_snapshot = _order(tenant, cust, "ORD-B", "200")
     not_invoiced = _order(tenant, cust, "ORD-C", "50")
     db_session.add_all([invoiced_before_snapshot, invoiced_after_snapshot, not_invoiced])
+    await db_session.flush()
+    # Invoices synced before lines were sent: each takes its whole order out of the count.
+    db_session.add_all([
+        Invoice(tenant_id=tenant.id, customer_id=cust.id, order_id=order.id,
+                tally_voucher_no=f"INV-{order.order_reference}", invoice_date=NOW.date(),
+                amount=order.total_amount, created_at=synced)
+        for order, synced in ((invoiced_before_snapshot, NOW - timedelta(hours=3)),
+                              (invoiced_after_snapshot, NOW - timedelta(hours=1)))
+    ])
     await db_session.flush()
 
     # ORD-A is inside the 1000 balance already; ORD-B's invoice is newer than the balance.

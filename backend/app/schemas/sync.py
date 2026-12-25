@@ -1,5 +1,5 @@
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
 
@@ -58,6 +58,8 @@ class InboundInvoiceLine(BaseModel):
     quantity: str = Field(default="", max_length=64)
     rate: str = Field(default="", max_length=64)
     amount: Decimal
+    # The Sales Order this line was billed against, when Tally records it per line.
+    order_reference: str | None = Field(default=None, max_length=64)
 
 
 class InboundInvoiceCharge(BaseModel):
@@ -95,6 +97,29 @@ class InboundInvoicePayload(BaseModel):
     def all_order_references(self) -> list[str]:
         refs = [*self.order_references, *([self.order_reference] if self.order_reference else [])]
         return sorted({r.strip() for r in refs if r and r.strip()})
+
+
+class InboundInvoiceVoucherKey(BaseModel):
+    tally_voucher_no: str = Field(..., min_length=1, max_length=128)
+    tally_voucher_guid: str | None = Field(default=None, max_length=128)
+
+
+class InboundInvoicesCompleteRequest(BaseModel):
+    """Every sales invoice Tally has dated from_date..to_date (the agent's export window).
+    Stored invoices in that window that aren't listed were cancelled or deleted in Tally.
+    May be empty: a window with no invoices is normal."""
+
+    from_date: date
+    to_date: date
+    vouchers: list[InboundInvoiceVoucherKey] = Field(
+        default_factory=list, max_length=MAX_COMPLETE_LIST
+    )
+
+    @model_validator(mode="after")
+    def _window(self) -> "InboundInvoicesCompleteRequest":
+        if not timedelta(0) <= self.to_date - self.from_date <= timedelta(days=366):
+            raise ValueError("to_date must be on or after from_date, at most 366 days later")
+        return self
 
 
 class InboundInvoiceBatchRequest(BaseModel):

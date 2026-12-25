@@ -61,6 +61,8 @@ Run these in another terminal while the server is running (`--url` if not on por
 ```bash
 uv run python -m devtools.fake_tally state                  # stored orders, invoices, mode
 uv run python -m devtools.fake_tally invoice <order> [--freight N] [--discount N] [--date YYYY-MM-DD]
+uv run python -m devtools.fake_tally invoice <order> --item "Desi Ghee 1L=2"   # bill part of it
+uv run python -m devtools.fake_tally cancel-invoice <number>   # as cancelling it in Tally
 uv run python -m devtools.fake_tally mode <mode> [--delay SECONDS]
 uv run python -m devtools.fake_tally reset                  # forget orders and invoices
 ```

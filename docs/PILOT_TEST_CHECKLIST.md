@@ -132,6 +132,8 @@ or **[real WhatsApp]** need the live service and only pass once run against it.
 | | Do this | Expected | Notes |
 |---|---|---|---|
 | [ ] | Invoice a synced order (fake: `fake_tally invoice ORD-…`; real: make a Sales invoice against the Sales Order in Tally). Wait a cycle. | The invoice appears in the console and app, linked to the order. The order no longer counts toward credit exposure. | |
+| [ ] | Invoice only part of a synced order (fake: `fake_tally invoice ORD-… --item "<item>=<qty>"`; real: bill fewer units against the Sales Order). Wait two cycles, then Menu → **My balance**. | "Orders placed but not billed yet" still includes the unbilled part of that order (quantity left × the order's rate), not the whole order or nothing. | |
+| [ ] | Cancel that invoice (fake: `fake_tally cancel-invoice <number>`; real: cancel the voucher in Tally). Wait two cycles. | The bill is gone from the app and **My bills**; the whole order counts as not billed again. | |
 | [ ] | Menu → **My balance**. | Tally outstanding, orders not billed yet, and the time Tally was last read. | |
 | [ ] | Ask in Hinglish: "kitna baaki hai". | The same balance reply. | |
 | [ ] | Menu → **My bills**. | The 5 latest bills with number, date and amount; the PDF of the latest is attached. | |

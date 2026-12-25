@@ -253,7 +253,7 @@ def _entries(voucher: ET.Element, *tags: str) -> list[ET.Element]:
     return []
 
 
-def _invoice_details(voucher: ET.Element, party: str) -> dict[str, list[dict[str, str]]]:
+def _invoice_details(voucher: ET.Element, party: str) -> dict[str, list[dict[str, Any]]]:
     """Item lines and the other ledger lines (GST, freight, discount, round-off) of a sales
     voucher, for the bill copy the cloud sends customers. Charge amounts keep Tally's sign
     on a sales voucher: positive adds to the bill, negative (e.g. a discount) reduces it."""
@@ -262,8 +262,19 @@ def _invoice_details(voucher: ET.Element, party: str) -> dict[str, list[dict[str
         name = (entry.findtext("STOCKITEMNAME") or "").strip()
         if not name:
             continue
+        # The Sales Order this line was billed against (Tally keeps it per line, in the
+        # batch allocation), so the cloud knows how much of each order has been billed.
+        line_order = next(
+            (
+                (elem.text or "").strip()
+                for elem in entry.iter("ORDERNO")
+                if (elem.text or "").strip()
+            ),
+            None,
+        )
         lines.append(
             {
+                "order_reference": line_order,
                 "name": name,
                 "quantity": (entry.findtext("BILLEDQTY") or entry.findtext("ACTUALQTY") or "")
                 .strip(),

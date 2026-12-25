@@ -1,6 +1,7 @@
 """Regression tests: oversized exports, poison batches, Tally downtime, failed write-back retry."""
 
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -279,12 +280,13 @@ async def test_complete_lists_follow_the_rows_so_the_cloud_can_drop_deleted_ones
     report = await _cycle(tally, cloud, queue)
     assert cloud.pushed == [
         "catalog", "catalog", "catalog", "catalog/complete", "customers", "customers/complete",
-    ]  # invoices cover a date window, so they never send a complete list
+        "invoices/complete",  # no invoices in the window: still sent, so deletions show
+    ]
     assert cloud.complete_lists["catalog"]["skus"] == [f"SKU-{i}" for i in range(1200)]
     assert cloud.complete_lists["customers"] == {
         "tally_ledger_guids": ["g1"], "whatsapp_phones": ["9811100001", "9811100002"],
     }
-    assert report.inbound_deactivated == 4  # the fake cloud reports 2 per list
+    assert report.inbound_deactivated == 6  # the fake cloud reports 2 per list
     assert queue.list_inbound_batches() == []
 
 
@@ -304,11 +306,31 @@ async def test_complete_list_waits_for_its_rows_and_only_the_latest_is_kept(
 
     cloud.fail_customers = False
     await _cycle(tally, cloud, queue)
-    assert cloud.pushed[-2:] == ["customers", "customers/complete"]
+    assert cloud.pushed[-3:] == ["customers", "customers/complete", "invoices/complete"]
 
 
-async def test_an_empty_export_sends_no_complete_list(tmp_path: Path) -> None:
+async def test_an_empty_catalog_or_customer_export_sends_no_complete_list(
+    tmp_path: Path,
+) -> None:
     tally, cloud = FakeTally(stock_count=0), FakeCloud()
     queue = OfflineQueueStore(tmp_path / "q.sqlite3")
     await _cycle(tally, cloud, queue)
-    assert cloud.complete_lists == {}
+    assert set(cloud.complete_lists) == {"invoices"}  # an empty invoice window is normal
+    assert cloud.complete_lists["invoices"]["vouchers"] == []
+
+
+async def test_invoice_list_names_every_voucher_in_the_export_window(tmp_path: Path) -> None:
+    tally, cloud = FakeTally(stock_count=1), FakeCloud()
+    tally.invoices_xml = (
+        "<ENVELOPE><COLLECTION>"
+        '<VOUCHER VCHTYPE="Sales"><GUID>g-1</GUID><DATE>20261220</DATE>'
+        "<VOUCHERNUMBER>S/1</VOUCHERNUMBER><PARTYLEDGERNAME>Sharma</PARTYLEDGERNAME>"
+        "</VOUCHER></COLLECTION></ENVELOPE>"
+    )
+    queue = OfflineQueueStore(tmp_path / "q.sqlite3")
+    await _cycle(tally, cloud, queue)
+    window = cloud.complete_lists["invoices"]
+    assert window["vouchers"] == [{"tally_voucher_no": "S/1", "tally_voucher_guid": "g-1"}]
+    start, end = date.fromisoformat(window["from_date"]), date.fromisoformat(window["to_date"])
+    assert end == date.today() and (end - start).days == 7  # the default lookback
+    assert cloud.pushed[-2:] == ["invoices", "invoices/complete"]

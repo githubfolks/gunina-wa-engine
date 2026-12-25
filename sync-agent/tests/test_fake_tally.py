@@ -106,7 +106,8 @@ async def test_sales_order_then_invoice_round_trip(fake: Running) -> None:
     # 2580 + 100 - 80 = 2600 taxable, + 9% CGST + 9% SGST = 3068.00
     assert inv["amount"] == "3068.00"
     assert inv["lines"] == [
-        {"name": "Desi Ghee 1L", "quantity": "4 Nos", "rate": "645.00/Nos", "amount": "2580.00"}
+        {"name": "Desi Ghee 1L", "quantity": "4 Nos", "rate": "645.00/Nos", "amount": "2580.00",
+         "order_reference": "GWA-0001"}
     ]
     assert {c["name"]: c["amount"] for c in inv["charges"]} == {
         "Freight Charges": "100.00",
@@ -116,6 +117,25 @@ async def test_sales_order_then_invoice_round_trip(fake: Running) -> None:
     }
     customers = {c["name"]: c for c in await fake.client().export_debtors()}
     assert customers["Sharma Kirana Store"]["ledger_balance"] == "15568.00"  # 12500 + 3068
+
+
+async def test_partial_invoice_then_cancelling_it(fake: Running) -> None:
+    await fake.client().create_sales_order(_order())
+    inv = fake.tally.invoice_order("GWA-0001", quantities={"Desi Ghee 1L": Decimal("1")})
+    [exported] = await fake.client().export_sales_invoices(7)
+    assert exported["lines"] == [
+        {"name": "Desi Ghee 1L", "quantity": "1 Nos", "rate": "645.00/Nos", "amount": "645.00",
+         "order_reference": "GWA-0001"}
+    ]
+    customers = {c["name"]: c for c in await fake.client().export_debtors()}
+    assert customers["Sharma Kirana Store"]["ledger_balance"] == "13261.00"  # 12500 + 761
+
+    fake.tally.cancel_invoice(inv["number"])
+    assert await fake.client().export_sales_invoices(7) == []
+    customers = {c["name"]: c for c in await fake.client().export_debtors()}
+    assert customers["Sharma Kirana Store"]["ledger_balance"] == "12500.00"
+    with pytest.raises(KeyError):
+        fake.tally.invoice_order("GWA-0001", quantities={"Sugar": Decimal("1")})
 
 
 async def test_invoice_export_respects_the_date_range(fake: Running) -> None:

@@ -7,8 +7,10 @@ It answers the sync agent's requests the way TallyPrime does:
   ``devtools.tally_capture`` so the agent is tested against Tally's own formats.
 * Sales Order imports are checked against those masters (party ledger, stock items, units,
   godown), stored, and answered with Tally's import response.
-* Invoicing a stored Sales Order (``invoice`` command) adds a Sales voucher made against it,
-  as Tally does when the dealer invoices the order, and raises the party's balance.
+* Invoicing a stored Sales Order (``invoice`` command, or only some items with ``--item``)
+  adds a Sales voucher made against it, as Tally does when the dealer invoices the order, and
+  raises the party's balance. ``cancel-invoice`` takes it out of the export and the balance
+  again, as cancelling the voucher in Tally does.
 
 It does not run TDL: the invoice export returns every uncancelled voucher in the date range,
 which is what the agent's filter asks real Tally for. Stock closing balances are not reduced.
@@ -34,7 +36,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -236,6 +238,8 @@ class FakeTally:
             return collection_envelope("")
         billed: dict[str, Decimal] = {}
         for inv in self.state.invoices:
+            if inv.get("cancelled"):
+                continue
             billed[inv["party"]] = billed.get(inv["party"], Decimal("0")) + Decimal(inv["total"])
         if not billed:
             return text  # unchanged: keeps a captured file byte for byte
@@ -263,7 +267,7 @@ class FakeTally:
                 vouchers.append(ET.tostring(vch, encoding="unicode"))
         for inv in self.state.invoices:
             when = date.fromisoformat(inv["date"])
-            if from_date <= when <= to_date:
+            if not inv.get("cancelled") and from_date <= when <= to_date:
                 vouchers.append(invoice_voucher_xml(inv))
         return collection_envelope("".join(vouchers))
 
@@ -349,14 +353,29 @@ class FakeTally:
         freight: Decimal = Decimal("0"),
         discount: Decimal = Decimal("0"),
         on: date | None = None,
+        quantities: dict[str, Decimal] | None = None,
     ) -> dict[str, Any]:
-        """Make a Sales invoice against a stored Sales Order, as the dealer would in Tally."""
+        """Make a Sales invoice against a stored Sales Order, as the dealer would in Tally.
+
+        ``quantities`` (item name -> quantity) bills only part of the order.
+        """
         with self.lock:
             orders = [o for o in self.state.sales_orders if o["number"] == order_number]
             if not orders:
                 raise KeyError(f"No Sales Order {order_number!r} in fake Tally")
             order = orders[-1]
-            subtotal = sum((Decimal(line["amount"]) for line in order["lines"]), Decimal("0"))
+            lines = order["lines"]
+            if quantities:
+                by_item = {line["item"]: line for line in order["lines"]}
+                unknown = sorted(set(quantities) - set(by_item))
+                if unknown:
+                    raise KeyError(f"Not in Sales Order {order_number}: {', '.join(unknown)}")
+                lines = [
+                    {**by_item[item], "qty": str(qty),
+                     "amount": str(_money(qty * Decimal(by_item[item]["rate"])))}
+                    for item, qty in quantities.items()
+                ]
+            subtotal = sum((Decimal(line["amount"]) for line in lines), Decimal("0"))
             taxable = subtotal + freight - discount
             half_gst = _money(taxable * self.gst_rate / 200)
             before_round = taxable + 2 * half_gst
@@ -377,7 +396,7 @@ class FakeTally:
                 "date": (on or date.today()).isoformat(),
                 "party": order["party"],
                 "order_number": order["number"],
-                "lines": order["lines"],
+                "lines": lines,
                 "charges": charges,
                 "total": str(_money(total)),
             }
@@ -391,6 +410,18 @@ class FakeTally:
             invoice["total"],
         )
         return invoice
+
+    def cancel_invoice(self, number: str) -> dict[str, Any]:
+        """Cancel an invoice, as the dealer would in Tally: it leaves the export and the
+        customer's balance."""
+        with self.lock:
+            matches = [i for i in self.state.invoices if i["number"] == number]
+            if not matches:
+                raise KeyError(f"No invoice {number!r} in fake Tally")
+            matches[0]["cancelled"] = True
+            self.state.save()
+        logger.info("Sales invoice %s cancelled", number)
+        return matches[0]
 
     def set_mode(self, mode: str, delay_seconds: float | None = None) -> None:
         if mode not in MODES:
@@ -505,8 +536,14 @@ def make_handler(tally: FakeTally) -> type[BaseHTTPRequestHandler]:
                         freight=Decimal(str(args.get("freight", 0))),
                         discount=Decimal(str(args.get("discount", 0))),
                         on=date.fromisoformat(args["date"]) if args.get("date") else None,
+                        quantities={
+                            item: Decimal(str(qty))
+                            for item, qty in (args.get("items") or {}).items()
+                        },
                     )
                     self._json(200, invoice)
+                elif path == "/_fake/cancel-invoice":
+                    self._json(200, tally.cancel_invoice(str(args["number"])))
                 elif path == "/_fake/mode":
                     tally.set_mode(args["mode"], args.get("delay"))
                     self._json(200, {"mode": tally.state.mode})
@@ -515,7 +552,7 @@ def make_handler(tally: FakeTally) -> type[BaseHTTPRequestHandler]:
                     self._json(200, {"reset": True})
                 else:
                     self._json(404, {"error": f"unknown command {path}"})
-            except (KeyError, ValueError) as exc:
+            except (KeyError, ValueError, InvalidOperation) as exc:
                 self._json(400, {"error": str(exc)})
 
     return Handler
@@ -547,7 +584,7 @@ def _call(url: str, path: str, payload: dict[str, Any] | None = None) -> Any:
         raise SystemExit(f"Fake Tally is not running at {url}: {exc.reason}") from exc
 
 
-COMMANDS = ("serve", "invoice", "mode", "state", "reset")
+COMMANDS = ("serve", "invoice", "cancel-invoice", "mode", "state", "reset")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -582,6 +619,12 @@ def main(argv: list[str] | None = None) -> None:
     inv.add_argument("--freight", default="0")
     inv.add_argument("--discount", default="0")
     inv.add_argument("--date", help="invoice date YYYY-MM-DD (default today)")
+    inv.add_argument(
+        "--item", action="append", default=[], metavar="NAME=QTY",
+        help="bill only part of the order: this item and quantity (repeatable)",
+    )
+    cancel = sub.add_parser("cancel-invoice", help="cancel an invoice, as the dealer would")
+    cancel.add_argument("number", help="the invoice number shown by `invoice` or `state`")
 
     mode = sub.add_parser("mode", help="change the failure mode while the server runs")
     mode.add_argument(
@@ -591,7 +634,7 @@ def main(argv: list[str] | None = None) -> None:
 
     state_cmd = sub.add_parser("state", help="show stored Sales Orders, invoices and mode")
     reset = sub.add_parser("reset", help="forget all Sales Orders and invoices")
-    for cmd in (inv, mode, state_cmd, reset):
+    for cmd in (inv, cancel, mode, state_cmd, reset):
         cmd.add_argument("--url", default="http://127.0.0.1:9000", help=url_help)
 
     args = parser.parse_args(argv)
@@ -603,7 +646,19 @@ def main(argv: list[str] | None = None) -> None:
         }
         if args.date:
             payload["date"] = args.date
+        if args.item:
+            try:
+                payload["items"] = dict(
+                    (name.strip(), qty.strip())
+                    for name, qty in (spec.rsplit("=", 1) for spec in args.item)
+                )
+            except ValueError:
+                parser.error('--item takes NAME=QTY, e.g. --item "Desi Ghee 1L=2"')
         print(json.dumps(_call(args.url, "/_fake/invoice", payload), indent=2))
+    elif args.command == "cancel-invoice":
+        print(json.dumps(
+            _call(args.url, "/_fake/cancel-invoice", {"number": args.number}), indent=2
+        ))
     elif args.command == "mode":
         print(json.dumps(_call(args.url, "/_fake/mode", {"mode": args.mode, "delay": args.delay})))
     elif args.command == "state":

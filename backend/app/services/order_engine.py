@@ -1,10 +1,11 @@
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, false, func, not_, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.integrations.ai_providers import EmbeddingProvider
@@ -12,6 +13,7 @@ from app.models.audit import AuditLog
 from app.models.catalog import CatalogItem, Customer
 from app.models.order import (
     ErpSyncStatus,
+    Invoice,
     Order,
     OrderItem,
     OrderStatus,
@@ -143,6 +145,69 @@ async def price_draft_items(
     )
 
 
+_QUANTITY = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+
+def billed_quantity(text: str | None) -> Decimal | None:
+    """The number in Tally's quantity text ("2 TIN", "1,200.500 Kg"); None if there is none."""
+    match = _QUANTITY.search(text or "")
+    if match is None:
+        return None
+    try:
+        return Decimal(match.group().replace(",", ""))
+    except InvalidOperation:
+        return None
+
+
+def _item_key(name: str | None) -> str:
+    return " ".join((name or "").lower().split())
+
+
+def _billed_by_order(
+    invoices: list[Invoice], orders: dict[str, Order], items: dict[str, list[OrderItem]]
+) -> tuple[dict[tuple[str, str], Decimal], set[str]]:
+    """What the invoices bill, per (order reference, item): quantities from item lines, and
+    the orders billed by an invoice that has no item lines (counted as fully billed).
+
+    A line goes to the order Tally recorded on it; otherwise, for an invoice made against
+    several orders, it fills them oldest first, each up to what it still waits for.
+    """
+    billed: dict[tuple[str, str], Decimal] = {}
+    fully_billed: set[str] = set()
+    ordered = {
+        (ref, _item_key(it.item_name_snapshot)): Decimal(it.quantity)
+        for ref, its in items.items()
+        for it in its
+    }
+    for inv in invoices:
+        details = inv.details or {}
+        refs = [r for r in details.get("order_references") or [] if r in orders]
+        if not refs and inv.order_id is not None:
+            refs = [ref for ref, o in orders.items() if o.id == inv.order_id]
+        lines = details.get("lines") or []
+        if not lines:
+            fully_billed.update(refs)  # synced before lines were sent: the old rule
+            continue
+        refs.sort(key=lambda r: orders[r].created_at)
+        for line in lines:
+            qty = billed_quantity(line.get("quantity"))
+            if qty is None or qty <= 0:
+                continue  # unreadable: leave the order counting
+            item = _item_key(line.get("name"))
+            own = line.get("order_reference")
+            candidates = [own] if own in orders else refs
+            for i, ref in enumerate(candidates):
+                left = ordered.get((ref, item), Decimal(0)) - billed.get((ref, item), Decimal(0))
+                # Fill each order up to what it still waits for; the last takes any excess.
+                take = qty if i == len(candidates) - 1 else min(qty, max(left, Decimal(0)))
+                if take > 0:
+                    billed[(ref, item)] = billed.get((ref, item), Decimal(0)) + take
+                    qty -= take
+                if qty <= 0:
+                    break
+    return billed, fully_billed
+
+
 async def calculate_effective_exposure(
     db: AsyncSession,
     *,
@@ -150,37 +215,80 @@ async def calculate_effective_exposure(
     customer: Customer,
     now: datetime | None = None,
 ) -> Decimal:
-    """Tally ledger balance + live orders that the balance doesn't include yet.
+    """Tally ledger balance + the part of live orders that the balance doesn't include yet.
 
-    Orders reach Tally as *Sales Orders*, which don't touch the ledger; only the invoice
-    does. So an order counts until a synced Tally invoice references it **and** the
-    customer's ledger snapshot was taken after that (the balance then includes it).
+    Orders reach Tally as *Sales Orders*, which don't touch the ledger; only invoices do. An
+    order counts for what is still unbilled: each item's ordered quantity minus what synced
+    invoices made against it have billed, valued at the order's rate. Only invoices synced
+    before the customer's ledger snapshot count (the balance then includes them), and an
+    invoice cancelled or deleted in Tally doesn't count at all. When a line can't be read
+    (no quantity, an item name that doesn't match) the order keeps counting: that can mean
+    more approvals, never fewer.
+
     Orders already in Tally stop counting after the tenant's ``exposure_max_days`` even if
-    no invoice is seen, for clients who invoice without picking the Sales Order.
-    Orders not yet written to Tally always count.
+    no invoice is seen, for clients who invoice without picking the Sales Order. Orders not
+    yet written to Tally always count.
     """
     current = now or datetime.now(UTC)
     max_days = (
         await db.execute(select(Tenant.exposure_max_days).where(Tenant.id == tenant_id))
     ).scalar_one()
+    orders = list((await db.execute(
+        select(Order).where(
+            Order.tenant_id == tenant_id,
+            Order.customer_id == customer.id,
+            Order.status.in_(sorted(OPEN_EXPOSURE_STATUSES)),
+            or_(
+                Order.erp_sync_status != ErpSyncStatus.SYNCED.value,
+                Order.created_at >= current - timedelta(days=max_days),
+            ),
+        )
+    )).scalars())
+    total = Decimal(customer.ledger_balance)
+    in_tally = {
+        o.order_reference: o for o in orders if o.erp_sync_status == ErpSyncStatus.SYNCED.value
+    }
+    for order in orders:
+        if order.order_reference not in in_tally:
+            total += Decimal(order.total_amount)
+
     ledger_as_of = customer.last_synced_at
-    in_ledger = (
-        and_(Order.invoiced_at.is_not(None), Order.invoiced_at <= ledger_as_of)
-        if ledger_as_of is not None
-        else false()
-    )
-    counted = or_(
-        Order.erp_sync_status != ErpSyncStatus.SYNCED.value,
-        and_(Order.created_at >= current - timedelta(days=max_days), not_(in_ledger)),
-    )
-    open_orders_stmt = select(func.coalesce(func.sum(Order.total_amount), Decimal("0.00"))).where(
-        Order.tenant_id == tenant_id,
-        Order.customer_id == customer.id,
-        Order.status.in_(sorted(OPEN_EXPOSURE_STATUSES)),
-        counted,
-    )
-    open_orders_total = (await db.execute(open_orders_stmt)).scalar_one()
-    return _money(Decimal(customer.ledger_balance) + Decimal(open_orders_total))
+    invoices: list[Invoice] = []
+    if in_tally and ledger_as_of is not None:
+        invoices = list((await db.execute(
+            select(Invoice).where(
+                Invoice.tenant_id == tenant_id,
+                Invoice.customer_id == customer.id,
+                Invoice.cancelled_at.is_(None),
+                Invoice.created_at <= ledger_as_of,
+            ).order_by(Invoice.created_at)
+        )).scalars())
+    if not invoices:
+        return _money(total + sum((Decimal(o.total_amount) for o in in_tally.values()),
+                                  Decimal(0)))
+
+    items: dict[str, list[OrderItem]] = {ref: [] for ref in in_tally}
+    by_id = {o.id: ref for ref, o in in_tally.items()}
+    for item in (await db.execute(
+        select(OrderItem).where(OrderItem.order_id.in_(list(by_id)))
+    )).scalars():
+        items[by_id[item.order_id]].append(item)
+    billed, fully_billed = _billed_by_order(invoices, in_tally, items)
+
+    for ref, order in in_tally.items():
+        if ref in fully_billed:
+            continue
+        if not items[ref]:
+            total += Decimal(order.total_amount)
+            continue
+        for it in items[ref]:
+            ordered_qty = Decimal(it.quantity)
+            if ordered_qty <= 0:
+                continue
+            left = max(ordered_qty - billed.get((ref, _item_key(it.item_name_snapshot)),
+                                                Decimal(0)), Decimal(0))
+            total += Decimal(it.line_total) * left / ordered_qty
+    return _money(total)
 
 
 def is_erp_snapshot_stale(

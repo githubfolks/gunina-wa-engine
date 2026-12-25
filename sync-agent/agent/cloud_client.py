@@ -91,6 +91,11 @@ class CloudSyncClient:
             },
         )
 
+    async def complete_invoices(self, window: dict[str, Any]) -> dict[str, Any]:
+        """Every invoice Tally has in the export window; the cloud marks stored invoices in
+        that window that aren't listed as cancelled."""
+        return await self._request("POST", "/sync/inbound/invoices/complete", json_body=window)
+
     async def push_invoices(self, invoices: list[dict[str, Any]]) -> dict[str, Any]:
         return await self._request(
             "POST", "/sync/inbound/invoices", json_body={"invoices": invoices}

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import date, timedelta
 from typing import Any
 
 from agent.cloud_client import CloudSyncClient, CloudSyncError
@@ -33,11 +34,12 @@ def _chunk(rows: list[Any], size: int = INBOUND_CHUNK_SIZE) -> list[list[Any]]:
     return [rows[i : i + size] for i in range(0, len(rows), size)]
 
 
-def _complete_list(batch_type: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """What Tally has now, sent after the rows so the cloud can deactivate what was deleted.
-
-    Only for full exports (catalog, customers); invoices cover a date window, not everything.
-    """
+def _complete_list(
+    batch_type: str, rows: list[dict[str, Any]], invoice_window: tuple[date, date]
+) -> dict[str, Any] | None:
+    """What Tally has now, sent after the rows so the cloud can deactivate what was deleted
+    (items, customers) or mark cancelled what was cancelled or deleted (invoices, within the
+    export's date window)."""
     if batch_type == "catalog":
         return {"skus": [r["sku"] for r in rows]}
     if batch_type == "customers":
@@ -46,6 +48,19 @@ def _complete_list(batch_type: str, rows: list[dict[str, Any]]) -> dict[str, Any
                 r["tally_ledger_guid"] for r in rows if r.get("tally_ledger_guid")
             ],
             "whatsapp_phones": [r["whatsapp_phone"] for r in rows],
+        }
+    if batch_type == "invoices":
+        start, end = invoice_window
+        return {
+            "from_date": start.isoformat(),
+            "to_date": end.isoformat(),
+            "vouchers": [
+                {
+                    "tally_voucher_no": r["tally_voucher_no"],
+                    "tally_voucher_guid": r.get("tally_voucher_guid"),
+                }
+                for r in rows
+            ],
         }
     return None
 
@@ -85,8 +100,11 @@ async def run_sync_cycle(
     #    Each export is independent: one failing must not block the other or the outbound
     #    write-backs below.
     #    Customers go before invoices so an invoice's customer already exists in the cloud.
+    today = date.today()
+    invoice_window = (today - timedelta(days=invoice_lookback_days), today)
+
     async def export_invoices() -> list[dict[str, Any]]:
-        return await tally.export_sales_invoices(invoice_lookback_days)
+        return await tally.export_sales_invoices(invoice_lookback_days, today=today)
 
     exports = (
         ("catalog", "items", tally.export_stock_items, INBOUND_CHUNK_SIZE),
@@ -100,15 +118,18 @@ async def run_sync_cycle(
             logger.warning("TallyPrime %s export failed: %s", batch_type, exc)
             report.inbound_export_errors += 1
             continue
-        if rows:
+        # A window with no invoices is normal (and must still clear older unsent ones, so a
+        # deleted invoice is noticed); an empty catalog or customer list is not.
+        if rows or batch_type == "invoices":
             queue.replace_inbound_snapshot(
                 batch_type, [{key: chunk} for chunk in _chunk(rows, chunk_size)]
             )
-            complete = _complete_list(batch_type, rows)
+            complete = _complete_list(batch_type, rows, invoice_window)
             if complete is not None:
                 # Queued after the rows (and replacing any unsent older list), so it's only
-                # sent once they have gone through. An empty export sends nothing: it more
-                # likely means the wrong company than that everything was deleted.
+                # sent once they have gone through. An empty catalog or customer export
+                # sends nothing: it more likely means the wrong company than that everything
+                # was deleted.
                 queue.replace_inbound_snapshot(f"{batch_type}_complete", [complete])
 
     # 3. Flush queued inbound batches to Cloud
@@ -123,14 +144,15 @@ async def run_sync_cycle(
             elif batch_type == "invoices":
                 await cloud.push_invoices(payload["invoices"])
                 report.inbound_invoices_synced += len(payload["invoices"])
-            elif batch_type in ("catalog_complete", "customers_complete"):
-                result = (
-                    await cloud.complete_catalog(payload["skus"])
-                    if batch_type == "catalog_complete"
-                    else await cloud.complete_customers(
+            elif batch_type in ("catalog_complete", "customers_complete", "invoices_complete"):
+                if batch_type == "catalog_complete":
+                    result = await cloud.complete_catalog(payload["skus"])
+                elif batch_type == "customers_complete":
+                    result = await cloud.complete_customers(
                         payload["tally_ledger_guids"], payload["whatsapp_phones"]
                     )
-                )
+                else:
+                    result = await cloud.complete_invoices(payload)
                 report.inbound_deactivated += int(result.get("processed", 0))
                 for error in result.get("errors") or []:
                     logger.warning("Cloud did not deactivate removed records: %s", error)
