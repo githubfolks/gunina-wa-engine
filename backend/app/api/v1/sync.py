@@ -12,6 +12,7 @@ from app.schemas.sync import (
     InboundCustomerBatchRequest,
     InboundCustomersCompleteRequest,
     InboundInvoiceBatchRequest,
+    InboundInvoicesCompleteRequest,
     InboundSyncSummary,
     OutboundOrderAckRequest,
     OutboundOrderAckResponse,
@@ -23,6 +24,7 @@ from app.services.media_storage import MediaStorage, get_media_storage
 from app.services.queue import JobEnqueuer, get_job_enqueuer
 from app.services.sync_service import (
     ack_outbound_order,
+    cancel_missing_invoices,
     deactivate_missing_catalog,
     deactivate_missing_customers,
     fetch_queued_outbound_orders,
@@ -99,6 +101,20 @@ async def inbound_invoices(
 ) -> InboundSyncSummary:
     return await sync_inbound_invoices(
         db, agent=agent, invoices=payload.invoices, storage=storage
+    )
+
+
+@router.post("/inbound/invoices/complete", response_model=InboundSyncSummary)
+async def inbound_invoices_complete(
+    payload: InboundInvoicesCompleteRequest,
+    agent: SyncAgent = Depends(get_current_sync_agent),
+    db: AsyncSession = Depends(get_db),
+) -> InboundSyncSummary:
+    """Every invoice Tally has in the agent's date window: stored ones not listed are marked
+    cancelled (processed = count)."""
+    return await cancel_missing_invoices(
+        db, agent=agent, from_date=payload.from_date, to_date=payload.to_date,
+        vouchers=[(v.tally_voucher_no, v.tally_voucher_guid) for v in payload.vouchers],
     )
 
 

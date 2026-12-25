@@ -65,8 +65,9 @@ async def test_sync_stores_lines_and_a_resync_without_them_keeps_them(
     inv = (await db_session.execute(select(Invoice))).scalar_one()
     assert inv.details == {
         "lines": [{"name": "Desi Ghee 1L", "quantity": "2 TIN", "rate": "600.00/TIN",
-                   "amount": "1200.00"}],
+                   "amount": "1200.00", "order_reference": None}],
         "charges": DETAILS["charges"],
+        "order_references": [],  # what each order has been billed, for credit exposure
     }
 
     await _push(client, token, _inv("S/107", "g107"))  # an older agent: no lines

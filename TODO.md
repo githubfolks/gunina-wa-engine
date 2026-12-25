@@ -107,8 +107,9 @@ The steps below are put in order in [docs/GO_LIVE.md](docs/GO_LIVE.md);
       remove more than half of them changes nothing (wrong company open).
 - [ ] **A new ledger reusing a deleted ledger's mobile** isn't synced while the old,
       inactive customer holds the number (the sync log names both). Let staff release it.
-- [ ] **Partial and cancelled invoices:** adjust credit exposure instead of treating one invoice
-      as covering the whole order for good.
+- [x] **Partial and cancelled invoices.** An order counts toward credit exposure for what is
+      still unbilled (per item, by quantity); an invoice cancelled or deleted in Tally within
+      the agent's look-back window is marked cancelled and its order counts again.
 - [ ] **Hinglish order-update template.** Updates sent after the 24h window use the tenant's
       one approved template and its language. A Hinglish customer still gets the English
       template; register a Hinglish template with Meta and pick it per customer.

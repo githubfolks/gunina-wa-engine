@@ -275,7 +275,10 @@ async def list_invoices(
     db: AsyncSession = Depends(get_db),
     page: Page = Depends(get_page),
 ) -> list[InvoiceRead]:
-    stmt = select(Invoice).where(Invoice.tenant_id == current_user.tenant_id)
+    stmt = select(Invoice).where(
+        Invoice.tenant_id == current_user.tenant_id,
+        Invoice.cancelled_at.is_(None),  # cancelled or deleted in Tally
+    )
     if is_dealer(current_user):
         matched_ids = await dealer_customer_ids(db, current_user)
         if not matched_ids:

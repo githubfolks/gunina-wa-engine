@@ -250,8 +250,14 @@ class Invoice(UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin, Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     # Null until a PDF is supplied (Tally's XML interface syncs data, not PDFs).
     pdf_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # {"lines": [{name, quantity, rate, amount}], "charges": [{name, amount}]} from Tally,
-    # for the generated bill copy. Null for invoices synced before lines were sent.
+    # Set when the voucher disappears from Tally's export (cancelled or deleted there); its
+    # orders count toward credit exposure again. Cleared if the voucher comes back.
+    cancelled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # {"lines": [{name, quantity, rate, amount, order_reference}], "charges": [{name, amount}],
+    #  "order_references": [...]} from Tally, for the bill copy and for credit exposure (what
+    # each order has been billed). Null for invoices synced before lines were sent.
     # none_as_null: None must be SQL NULL so a re-sync without lines keeps the stored ones.
     details: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB(none_as_null=True), nullable=True

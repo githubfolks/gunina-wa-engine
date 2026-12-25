@@ -221,13 +221,20 @@ Logs are written to `C:\ProgramData\GuninaTallySyncAgent\logs\`.
 - **Invoice PDFs are not synced.** Tally's XML interface can't produce PDFs, so invoices appear
   in the app as data (number, date, amount) without a download button. The cloud accepts a
   PDF if one is supplied later.
-- **Credit exposure** is the Tally outstanding balance plus every Gunina order Tally doesn't
-  count yet: an order counts until its invoice has synced and a later customer sync includes it,
-  or until it is 30 days old (change it in the admin console under *Tally sync → Credit exposure*,
-  `exposure_max_days` 1–365). Orders that never reached Tally always count.
-- **Partial or cancelled invoices:** one invoice against an order takes the whole order out of
-  the count, even if it covers only part of it. Cancelling an invoice in Tally after it synced
-  does not put the order back.
+- **Credit exposure** is the Tally outstanding balance plus the part of each Gunina order that
+  Tally doesn't count yet. An order counts for what is still unbilled: for each item, the
+  ordered quantity minus what invoices made against the Sales Order have billed (once a later
+  customer sync includes those invoices), at the order's rate. It stops counting after 30 days
+  in Tally even if no invoice is seen (change it in the admin console under *Tally sync →
+  Credit exposure*, `exposure_max_days` 1–365). Orders that never reached Tally always count.
+- **Cancelled or deleted invoices:** an invoice that disappears from Tally within the agent's
+  look-back window (`INVOICE_LOOKBACK_DAYS`, 7 by default) is marked cancelled at the next
+  cycle: it leaves the app and *My bills*, and its order counts again. One cancelled after it
+  has left that window isn't noticed.
+- **What can keep an order counting longer than it should:** an invoice made without picking
+  the Sales Order, an item billed in a different unit than ordered (e.g. boxes for pieces), or
+  an item name changed between the order and the invoice. The order then counts until the
+  30-day cut-off; that can mean an extra credit approval, never a missed one.
 - **Items or customers deleted in Tally** are deactivated in Gunina at the next sync cycle:
   items can no longer be ordered, and the bot treats the customer's number as unregistered
   (the console marks them *Not in Tally*). A customer is also deactivated when the ledger

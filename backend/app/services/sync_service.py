@@ -3,7 +3,7 @@ import binascii
 import hashlib
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, case, func, null, select, update
@@ -388,10 +388,12 @@ async def sync_inbound_invoices(
 
         voucher_no = inv.tally_voucher_no.strip()
         voucher_guid = (inv.tally_voucher_guid or "").strip() or None
+        refs = inv.all_order_references()
         details = (
             {
                 "lines": [line.model_dump(mode="json") for line in inv.lines],
                 "charges": [charge.model_dump(mode="json") for charge in inv.charges],
+                "order_references": refs,
             }
             if inv.lines or inv.charges
             else None
@@ -416,7 +418,6 @@ async def sync_inbound_invoices(
             )
 
         # Only the customer's own orders can be linked.
-        refs = inv.all_order_references()
         linked_orders = (
             (
                 await db.execute(
@@ -458,6 +459,7 @@ async def sync_inbound_invoices(
                 insert.excluded.pdf_object_key, Invoice.pdf_object_key
             ),
             "details": func.coalesce(insert.excluded.details, Invoice.details),
+            "cancelled_at": None,  # in Tally's export again
             "updated_at": datetime.now(UTC),
         }
         if voucher_guid:
@@ -501,6 +503,61 @@ async def sync_inbound_invoices(
     )
     await db.commit()
     return InboundSyncSummary(processed=processed, failed=failed, errors=errors)
+
+
+async def cancel_missing_invoices(
+    db: AsyncSession,
+    *,
+    agent: SyncAgent,
+    from_date: date,
+    to_date: date,
+    vouchers: list[tuple[str, str | None]],
+) -> InboundSyncSummary:
+    """Mark invoices dated in the agent's export window that Tally no longer lists (cancelled
+    or deleted there) as cancelled, so their orders count toward credit exposure again.
+
+    ``vouchers`` is every (number, guid) Tally has in the window. Stored invoices are matched
+    by GUID, or by number when stored without one. Cancelling can only raise exposure (more
+    approvals, never fewer), so there is no mass-change guard here.
+    """
+    started = datetime.now(UTC)
+    guids = {g.strip() for _, g in vouchers if g and g.strip()}
+    numbers = {n.strip() for n, _ in vouchers}
+    stored = list((await db.execute(
+        select(Invoice.id, Invoice.tally_voucher_no, Invoice.tally_voucher_guid).where(
+            Invoice.tenant_id == agent.tenant_id,
+            Invoice.cancelled_at.is_(None),
+            Invoice.invoice_date >= from_date,
+            Invoice.invoice_date <= to_date,
+        )
+    )).all())
+    gone = {
+        row.id: row.tally_voucher_no
+        for row in stored
+        if (row.tally_voucher_guid not in guids if row.tally_voucher_guid
+            else row.tally_voucher_no not in numbers)
+    }
+    if not gone:
+        return InboundSyncSummary(processed=0, failed=0)
+    now = datetime.now(UTC)
+    await db.execute(
+        update(Invoice).where(Invoice.id.in_(list(gone))).values(cancelled_at=now, updated_at=now)
+    )
+    removed = sorted(gone.values())
+    db.add(AuditLog(
+        tenant_id=agent.tenant_id, actor_type="sync_agent", actor_id=str(agent.id),
+        action="invoices.cancelled_in_tally", entity_type="invoice",
+        entity_id=str(agent.tenant_id),
+        after_state={"count": len(removed), "vouchers": removed[:AUDIT_NAMES_LIMIT],
+                     "window": [from_date.isoformat(), to_date.isoformat()]},
+    ))
+    db.add(SyncLog(
+        tenant_id=agent.tenant_id, agent_id=agent.id, direction=SyncDirection.INBOUND.value,
+        records_processed=len(gone), records_failed=0, status="success",
+        started_at=started, finished_at=now,
+    ))
+    await db.commit()
+    return InboundSyncSummary(processed=len(gone), failed=0)
 
 
 async def fetch_queued_outbound_orders(

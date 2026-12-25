@@ -1421,7 +1421,11 @@ async def _bills_reply(
     the uploaded PDF, or a bill copy generated from its Tally lines. Only this customer's
     bills are ever shown."""
     lang = customer_language(customer)
-    mine = (Invoice.tenant_id == tenant.id, Invoice.customer_id == customer.id)
+    mine = (
+        Invoice.tenant_id == tenant.id,
+        Invoice.customer_id == customer.id,
+        Invoice.cancelled_at.is_(None),  # cancelled or deleted in Tally
+    )
     recent = list(
         (
             await db.execute(
